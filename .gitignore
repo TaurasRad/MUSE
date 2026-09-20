@@ -1,0 +1,20 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.env
+.env.*
+*.egg-info/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Raw MaleCNS tables from Janelia (includes a 1GB edge list)
+data/malecns/*.feather
+
+# Nested L1 git clone; keep the unzipped CSVs instead
+data/l1/larval-drosophila-connectome/
+
+# Local training checkpoints
+*.pt

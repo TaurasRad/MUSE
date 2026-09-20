@@ -1,0 +1,24 @@
+{
+  "n_neurons": 3526,
+  "n_edges": 124988,
+  "min_weight": 5,
+  "w_syn_mV": 0.275,
+  "roles": {
+    "intrinsic": 2500,
+    "descending": 472,
+    "sensory": 466,
+    "motor": 88
+  },
+  "files": {
+    "weights": "male_cns_flight_weights.npz",
+    "neurons": "neurons.parquet",
+    "sensor_wiring": "sensor_wiring.npz"
+  },
+  "sensor_groups": {
+    "campaniform": 175,
+    "haltere": 205,
+    "visual_hs": 6,
+    "visual_vs": 34,
+    "wing": 46
+  }
+}

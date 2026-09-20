@@ -1,0 +1,100 @@
+"""Frozen connectome graph with learned sensory/motor adapters."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import torch
+from torch import nn
+
+from .connectome import FLIGHT_DIR, load_flight_graph
+from .sensors import SensoryEncoder, sensory_channel_mask
+
+
+class ConnectomeFlightPolicy(nn.Module):
+    """Sparse message-passing controller.
+
+    Connectivity and E/I signs stay frozen. Training only moves:
+    - gains on the frozen observation-to-sensory wiring
+    - a non-negative gain on each existing synapse
+    - a linear map from motor neurons onto actuator commands
+    """
+
+    def __init__(
+        self,
+        graph_dir: Path | None = None,
+        obs_dim: int = 12,
+        act_dim: int = 4,
+        steps: int = 4,
+        leak: float = 0.2,
+    ) -> None:
+        super().__init__()
+        packed = load_flight_graph(graph_dir or FLIGHT_DIR)
+        npz = packed["npz"]
+        data = torch.tensor(npz["data"], dtype=torch.float32)
+        indices = torch.tensor(npz["indices"], dtype=torch.int64)
+        indptr = torch.tensor(npz["indptr"], dtype=torch.int64)
+        n = int(len(indptr) - 1)
+
+        self.n = n
+        self.steps = steps
+        self.leak = leak
+        self.obs_dim = obs_dim
+        self.act_dim = act_dim
+
+        counts = (indptr[1:] - indptr[:-1]).to(torch.long)
+        rows = torch.repeat_interleave(torch.arange(n, dtype=torch.long), counts)
+        self.register_buffer("csr_values", data)
+        self.register_buffer("csr_indices", indices)
+        self.register_buffer("csr_rows", rows)
+        self.register_buffer("sensory_idx", torch.tensor(npz["sensory_idx"], dtype=torch.long))
+        self.register_buffer("motor_idx", torch.tensor(npz["motor_idx"], dtype=torch.long))
+
+        mask, groups = sensory_channel_mask(packed["neurons"], npz["sensory_idx"])
+        self.sensory = SensoryEncoder(mask)
+        self.sensor_groups = list(groups)
+        self.gain = nn.Parameter(torch.zeros_like(data))
+        self.out_proj = nn.Linear(int(max(self.motor_idx.numel(), 1)), act_dim)
+        nn.init.zeros_(self.out_proj.weight)
+        nn.init.zeros_(self.out_proj.bias)
+        self.bias = nn.Parameter(torch.zeros(n))
+        self.log_std = nn.Parameter(torch.full((act_dim,), -1.2))
+
+    def _sparse_values(self) -> torch.Tensor:
+        return self.csr_values * torch.nn.functional.softplus(self.gain)
+
+    def _spmm(self, h: torch.Tensor) -> torch.Tensor:
+        """Batched matvec: postsynaptic sum of signed connectome weights."""
+        values = self._sparse_values()
+        edge_h = h[:, self.csr_indices] * values.unsqueeze(0)
+        out = h.new_zeros(h.shape[0], self.n)
+        out.scatter_add_(1, self.csr_rows.unsqueeze(0).expand_as(edge_h), edge_h)
+        return out
+
+    def hidden(self, obs: torch.Tensor) -> torch.Tensor:
+        h = obs.new_zeros(obs.shape[0], self.n)
+        drive = self.sensory(obs) if self.sensory_idx.numel() else None
+        for _ in range(self.steps):
+            if drive is not None:
+                h = h.index_copy(1, self.sensory_idx, drive)
+            incoming = self._spmm(h) + self.bias
+            h = (1.0 - self.leak) * torch.tanh(incoming) + self.leak * h
+        return h
+
+    def forward(self, obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        h = self.hidden(obs)
+        motor = h[:, self.motor_idx] if self.motor_idx.numel() else h.new_zeros(obs.shape[0], 1)
+        mean = torch.tanh(self.out_proj(motor))
+        std = self.log_std.exp().expand_as(mean)
+        return mean, std
+
+    def act(self, obs: np.ndarray, deterministic: bool = False) -> tuple[np.ndarray, torch.Tensor, torch.Tensor]:
+        x = torch.as_tensor(obs, dtype=torch.float32).unsqueeze(0)
+        mean, std = self.forward(x)
+        dist = torch.distributions.Normal(mean, std)
+        action = mean if deterministic else dist.sample()
+        action = action.clamp(-1.0, 1.0)
+        logp = dist.log_prob(action).sum(-1)
+        entropy = dist.entropy().sum(-1)
+        return action.squeeze(0).detach().numpy(), logp.squeeze(0), entropy.squeeze(0)
