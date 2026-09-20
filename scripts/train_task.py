@@ -4,7 +4,7 @@ Usage:
     py -3 scripts/train_task.py
     py -3 scripts/train_task.py --task cf_hover --steps 8000
     py -3 scripts/train_task.py --task cf_path --steps 16000
-    py -3 scripts/train_task.py --task cf_eight_land --steps 16000
+    py -3 scripts/train_task.py --task cf_eight_land --epochs 500
     py -3 scripts/train_task.py --eval
 """
 
@@ -33,25 +33,20 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--task", choices=sorted(tasks), default="cf_path")
     parser.add_argument("--steps", type=int, default=8_192)
+    parser.add_argument("--epochs", type=int, default=None, help="PPO batches; overrides --steps as epochs*horizon.")
     parser.add_argument("--horizon", type=int, default=512)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--eval", action="store_true")
     parser.add_argument("--ckpt", type=Path, default=None)
-    parser.add_argument("--save-every", type=int, default=50, help="Write a snapshot every N PPO batches.")
+    parser.add_argument("--save-every", type=int, default=25, help="Write latest snapshot every N PPO batches.")
+    parser.add_argument("--keep-last", type=int, default=0, help="Keep only the newest N batch snapshots; 0 keeps all.")
     args = parser.parse_args()
     task_cls = tasks[args.task]
     ckpt = args.ckpt or (CKPT_DIR / f"{args.task}_policy.pt")
+    steps = args.epochs * args.horizon if args.epochs else args.steps
 
-    print(
-        json.dumps(
-            {
-                "task": task_cls.name,
-                "actions": list(task_cls.action_names),
-                "obs_dim": task_cls.obs_dim,
-            },
-            indent=2,
-        )
-    )
+    epochs = args.epochs or steps // args.horizon
+    print(f"training {task_cls.name}  {epochs} epochs  save every {args.save_every}")
     if args.eval:
         policy = ConnectomeFlightPolicy()
         packed = torch.load(ckpt, map_location="cpu")
@@ -61,11 +56,13 @@ def main() -> None:
 
     result = train(
         task_cls,
-        steps=args.steps,
+        steps=steps,
         horizon=args.horizon,
         lr=args.lr,
         ckpt=ckpt,
         save_every=args.save_every,
+        keep_last=args.keep_last,
+        epochs=epochs,
     )
     print("motor pools", json.dumps(result["pools"], indent=2))
 
