@@ -1,4 +1,4 @@
-"""Frozen connectome graph with learned sensory/motor adapters."""
+"""Frozen connectome graph with learned sensory gains and a fixed motor readout."""
 
 from __future__ import annotations
 
@@ -9,23 +9,23 @@ import torch
 from torch import nn
 
 from .connectome import FLIGHT_DIR, load_flight_graph
-from .sensors import SensoryEncoder, sensory_channel_mask
+from .outputs import ACT_DIM, motor_pools, FixedMotorReadout
+from .sensors import OBS_DIM, SensoryEncoder, sensory_channel_mask
 
 
 class ConnectomeFlightPolicy(nn.Module):
     """Sparse message-passing controller.
 
-    Connectivity and E/I signs stay frozen. Training only moves:
-    - gains on the frozen observation-to-sensory wiring
-    - a non-negative gain on each existing synapse
-    - a linear map from motor neurons onto actuator commands
+    Frozen: connectome zeros/signs, which sensors hit which cells, which
+    motor pools mean thrust/roll/pitch/yaw.
+    Learned: sensory gains, synapse gains, four pool scales, a critic.
     """
 
     def __init__(
         self,
         graph_dir: Path | None = None,
-        obs_dim: int = 12,
-        act_dim: int = 4,
+        obs_dim: int = OBS_DIM,
+        act_dim: int = ACT_DIM,
         steps: int = 4,
         leak: float = 0.2,
     ) -> None:
@@ -54,18 +54,20 @@ class ConnectomeFlightPolicy(nn.Module):
         mask, groups = sensory_channel_mask(packed["neurons"], npz["sensory_idx"])
         self.sensory = SensoryEncoder(mask)
         self.sensor_groups = list(groups)
+        self.motor = FixedMotorReadout(motor_pools(packed["neurons"], npz["motor_idx"]))
         self.gain = nn.Parameter(torch.zeros_like(data))
-        self.out_proj = nn.Linear(int(max(self.motor_idx.numel(), 1)), act_dim)
-        nn.init.zeros_(self.out_proj.weight)
-        nn.init.zeros_(self.out_proj.bias)
         self.bias = nn.Parameter(torch.zeros(n))
         self.log_std = nn.Parameter(torch.full((act_dim,), -1.2))
+        self.critic = nn.Sequential(
+            nn.Linear(obs_dim, 64),
+            nn.Tanh(),
+            nn.Linear(64, 1),
+        )
 
     def _sparse_values(self) -> torch.Tensor:
         return self.csr_values * torch.nn.functional.softplus(self.gain)
 
     def _spmm(self, h: torch.Tensor) -> torch.Tensor:
-        """Batched matvec: postsynaptic sum of signed connectome weights."""
         values = self._sparse_values()
         edge_h = h[:, self.csr_indices] * values.unsqueeze(0)
         out = h.new_zeros(h.shape[0], self.n)
@@ -82,19 +84,26 @@ class ConnectomeFlightPolicy(nn.Module):
             h = (1.0 - self.leak) * torch.tanh(incoming) + self.leak * h
         return h
 
-    def forward(self, obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(self, obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         h = self.hidden(obs)
-        motor = h[:, self.motor_idx] if self.motor_idx.numel() else h.new_zeros(obs.shape[0], 1)
-        mean = torch.tanh(self.out_proj(motor))
+        mean = self.motor(h)
         std = self.log_std.exp().expand_as(mean)
-        return mean, std
+        value = self.critic(obs).squeeze(-1)
+        return mean, std, value
 
-    def act(self, obs: np.ndarray, deterministic: bool = False) -> tuple[np.ndarray, torch.Tensor, torch.Tensor]:
+    def act(
+        self, obs: np.ndarray, deterministic: bool = False
+    ) -> tuple[np.ndarray, torch.Tensor, torch.Tensor, torch.Tensor]:
         x = torch.as_tensor(obs, dtype=torch.float32).unsqueeze(0)
-        mean, std = self.forward(x)
+        mean, std, value = self.forward(x)
         dist = torch.distributions.Normal(mean, std)
         action = mean if deterministic else dist.sample()
         action = action.clamp(-1.0, 1.0)
         logp = dist.log_prob(action).sum(-1)
         entropy = dist.entropy().sum(-1)
-        return action.squeeze(0).detach().numpy(), logp.squeeze(0), entropy.squeeze(0)
+        return (
+            action.squeeze(0).detach().numpy(),
+            logp.squeeze(0),
+            entropy.squeeze(0),
+            value.squeeze(0),
+        )

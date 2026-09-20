@@ -1,0 +1,143 @@
+"""PPO trainer for connectome policies on named flight tasks."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import torch
+from torch.optim import Adam
+
+from .policy import ConnectomeFlightPolicy
+
+
+def rollout(task, policy: ConnectomeFlightPolicy, horizon: int) -> dict:
+    obs = task.reset()
+    keys = ("obs", "act", "logp", "rew", "done", "val")
+    buf = {k: [] for k in keys}
+    for _ in range(horizon):
+        action, logp, _, value = policy.act(obs)
+        nxt, reward, done, _ = task.step(action)
+        buf["obs"].append(obs)
+        buf["act"].append(action)
+        buf["logp"].append(float(logp.detach()))
+        buf["rew"].append(reward)
+        buf["done"].append(float(done))
+        buf["val"].append(float(value.detach()))
+        obs = nxt
+        if done:
+            obs = task.reset()
+    return {k: np.asarray(v) for k, v in buf.items()}
+
+
+def gae(rew: np.ndarray, done: np.ndarray, val: np.ndarray, gamma: float = 0.99, lam: float = 0.95):
+    adv = np.zeros_like(rew, dtype=np.float32)
+    last = 0.0
+    for t in range(len(rew) - 1, -1, -1):
+        next_v = 0.0 if done[t] else (val[t + 1] if t + 1 < len(val) else 0.0)
+        delta = rew[t] + gamma * next_v - val[t]
+        last = delta + gamma * lam * (1.0 - done[t]) * last
+        adv[t] = last
+    ret = adv + val
+    adv = (adv - adv.mean()) / (adv.std() + 1e-8)
+    return adv, ret
+
+
+def ppo_update(policy: ConnectomeFlightPolicy, opt: Adam, batch: dict, clip: float = 0.2) -> dict:
+    obs = torch.as_tensor(batch["obs"], dtype=torch.float32)
+    act = torch.as_tensor(batch["act"], dtype=torch.float32)
+    old_logp = torch.as_tensor(batch["logp"], dtype=torch.float32)
+    adv = torch.as_tensor(batch["adv"], dtype=torch.float32)
+    ret = torch.as_tensor(batch["ret"], dtype=torch.float32)
+
+    mean, std, value = policy(obs)
+    dist = torch.distributions.Normal(mean, std)
+    logp = dist.log_prob(act).sum(-1)
+    ratio = (logp - old_logp).exp()
+    clipped = torch.clamp(ratio, 1.0 - clip, 1.0 + clip)
+    policy_loss = -(torch.min(ratio * adv, clipped * adv)).mean()
+    value_loss = torch.nn.functional.mse_loss(value, ret)
+    entropy = dist.entropy().sum(-1).mean()
+    loss = policy_loss + 0.5 * value_loss - 0.02 * entropy
+    opt.zero_grad()
+    loss.backward()
+    torch.nn.utils.clip_grad_norm_(policy.parameters(), 1.0)
+    opt.step()
+    return {
+        "loss": float(loss.detach()),
+        "policy": float(policy_loss.detach()),
+        "value": float(value_loss.detach()),
+    }
+
+
+@torch.no_grad()
+def evaluate(task_cls, policy: ConnectomeFlightPolicy, episodes: int = 4) -> dict:
+    lengths, returns, altitudes = [], [], []
+    for i in range(episodes):
+        task = task_cls()
+        obs = task.reset(seed=2000 + i)
+        total = 0.0
+        steps = 0
+        zs = []
+        done = False
+        while not done:
+            action, _, _, _ = policy.act(obs, deterministic=True)
+            obs, reward, done, info = task.step(action)
+            total += reward
+            steps += 1
+            zs.append(info.get("z", 0.0))
+        lengths.append(steps)
+        returns.append(total)
+        altitudes.append(float(np.mean(zs)) if zs else 0.0)
+    return {
+        "return": float(np.mean(returns)),
+        "length": float(np.mean(lengths)),
+        "altitude": float(np.mean(altitudes)),
+    }
+
+
+def train(
+    task_cls,
+    steps: int,
+    horizon: int = 512,
+    lr: float = 3e-4,
+    ckpt: Path | None = None,
+) -> dict:
+    policy = ConnectomeFlightPolicy()
+    opt = Adam(policy.parameters(), lr=lr)
+    collected = 0
+    best = -1e18
+    history = []
+    while collected < steps:
+        task = task_cls()
+        batch = rollout(task, policy, horizon)
+        adv, ret = gae(batch["rew"], batch["done"], batch["val"])
+        batch["adv"] = adv
+        batch["ret"] = ret
+        stats = ppo_update(policy, opt, batch)
+        collected += horizon
+        ev = evaluate(task_cls, policy, episodes=2)
+        row = {"step": collected, **stats, **ev}
+        history.append(row)
+        print(
+            f"step {collected:6d}  loss {stats['loss']:7.3f}  "
+            f"return {ev['return']:7.2f}  len {ev['length']:6.1f}  z {ev['altitude']:.2f}"
+        )
+        if ckpt is not None and ev["return"] > best:
+            best = ev["return"]
+            ckpt.parent.mkdir(parents=True, exist_ok=True)
+            torch.save(
+                {
+                    "model": policy.state_dict(),
+                    "task": task_cls.name,
+                    "action_names": list(task_cls.action_names),
+                    "eval": ev,
+                },
+                ckpt,
+            )
+    final = evaluate(task_cls, policy, episodes=5)
+    if ckpt is not None:
+        print(f"saved {ckpt}")
+    print(json.dumps(final, indent=2))
+    return {"history": history, "eval": final, "pools": policy.motor.pool_sizes()}
