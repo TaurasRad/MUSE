@@ -73,28 +73,47 @@ def ppo_update(policy: ConnectomeFlightPolicy, opt: Adam, batch: dict, clip: flo
 
 @torch.no_grad()
 def evaluate(task_cls, policy: ConnectomeFlightPolicy, episodes: int = 4) -> dict:
-    lengths, returns, altitudes = [], [], []
-    for i in range(episodes):
-        task = task_cls()
-        obs = task.reset(seed=2000 + i)
-        total = 0.0
-        steps = 0
-        zs = []
-        done = False
-        while not done:
-            action, _, _, _ = policy.act(obs, deterministic=True)
-            obs, reward, done, info = task.step(action)
-            total += reward
-            steps += 1
-            zs.append(info.get("z", 0.0))
-        lengths.append(steps)
-        returns.append(total)
-        altitudes.append(float(np.mean(zs)) if zs else 0.0)
-    return {
+    lengths, returns, altitudes, path_errs, progresses, lands = [], [], [], [], [], []
+    task = task_cls()
+    try:
+        for i in range(episodes):
+            obs = task.reset(seed=2000 + i)
+            total = 0.0
+            steps = 0
+            zs, perrs, dss = [], [], []
+            landed = False
+            done = False
+            while not done:
+                action, _, _, _ = policy.act(obs, deterministic=True)
+                obs, reward, done, info = task.step(action)
+                total += reward
+                steps += 1
+                zs.append(info.get("z", 0.0))
+                if "path_error" in info:
+                    perrs.append(info["path_error"])
+                if "progress" in info:
+                    dss.append(info["progress"])
+                landed = landed or bool(info.get("landed"))
+            lengths.append(steps)
+            returns.append(total)
+            altitudes.append(float(np.mean(zs)) if zs else 0.0)
+            path_errs.append(float(np.mean(perrs)) if perrs else 0.0)
+            progresses.append(float(np.mean(dss)) if dss else 0.0)
+            lands.append(float(landed))
+    finally:
+        if hasattr(task, "close"):
+            task.close()
+    out = {
         "return": float(np.mean(returns)),
         "length": float(np.mean(lengths)),
         "altitude": float(np.mean(altitudes)),
     }
+    if any(path_errs):
+        out["path_error"] = float(np.mean(path_errs))
+        out["progress"] = float(np.mean(progresses))
+    if any(lands) or getattr(task_cls, "name", "") == "cf_eight_land":
+        out["land_rate"] = float(np.mean(lands))
+    return out
 
 
 def train(
@@ -109,33 +128,42 @@ def train(
     collected = 0
     best = -1e18
     history = []
-    while collected < steps:
-        task = task_cls()
-        batch = rollout(task, policy, horizon)
-        adv, ret = gae(batch["rew"], batch["done"], batch["val"])
-        batch["adv"] = adv
-        batch["ret"] = ret
-        stats = ppo_update(policy, opt, batch)
-        collected += horizon
-        ev = evaluate(task_cls, policy, episodes=2)
-        row = {"step": collected, **stats, **ev}
-        history.append(row)
-        print(
-            f"step {collected:6d}  loss {stats['loss']:7.3f}  "
-            f"return {ev['return']:7.2f}  len {ev['length']:6.1f}  z {ev['altitude']:.2f}"
-        )
-        if ckpt is not None and ev["return"] > best:
-            best = ev["return"]
-            ckpt.parent.mkdir(parents=True, exist_ok=True)
-            torch.save(
-                {
-                    "model": policy.state_dict(),
-                    "task": task_cls.name,
-                    "action_names": list(task_cls.action_names),
-                    "eval": ev,
-                },
-                ckpt,
+    task = task_cls()
+    try:
+        while collected < steps:
+            batch = rollout(task, policy, horizon)
+            adv, ret = gae(batch["rew"], batch["done"], batch["val"])
+            batch["adv"] = adv
+            batch["ret"] = ret
+            stats = ppo_update(policy, opt, batch)
+            collected += horizon
+            ev = evaluate(task_cls, policy, episodes=2)
+            row = {"step": collected, **stats, **ev}
+            history.append(row)
+            extra = ""
+            if "path_error" in ev:
+                extra = f"  path {ev['path_error']:.2f}  prog {ev['progress']:.2f}"
+            if "land_rate" in ev:
+                extra += f"  land {ev['land_rate']:.2f}"
+            print(
+                f"step {collected:6d}  loss {stats['loss']:7.3f}  "
+                f"return {ev['return']:7.2f}  len {ev['length']:6.1f}  z {ev['altitude']:.2f}{extra}"
             )
+            if ckpt is not None and ev["return"] > best:
+                best = ev["return"]
+                ckpt.parent.mkdir(parents=True, exist_ok=True)
+                torch.save(
+                    {
+                        "model": policy.state_dict(),
+                        "task": task_cls.name,
+                        "action_names": list(task_cls.action_names),
+                        "eval": ev,
+                    },
+                    ckpt,
+                )
+    finally:
+        if hasattr(task, "close"):
+            task.close()
     final = evaluate(task_cls, policy, episodes=5)
     if ckpt is not None:
         print(f"saved {ckpt}")

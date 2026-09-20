@@ -6,3 +6,11 @@ seaborn
 networkx
 plotly
 torch
+gymnasium
+scipy
+transforms3d
+recordclass
+pybullet
+# Official gym-pybullet-drones metadata wants Python >=3.12. On 3.10:
+# py -3 -m pip install "git+https://github.com/utiasDSL/gym-pybullet-drones.git" --ignore-requires-python --no-deps
+gym-pybullet-drones @ git+https://github.com/utiasDSL/gym-pybullet-drones.git

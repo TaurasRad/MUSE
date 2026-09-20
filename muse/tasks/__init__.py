@@ -22,8 +22,18 @@ class FlightTask(Protocol):
 
 def available_tasks() -> dict[str, type]:
     from .hover import HoverTask
+    from .path import PathTask
 
-    return {"hover": HoverTask}
+    tasks: dict[str, type] = {"hover": HoverTask, "path": PathTask}
+    try:
+        from .crazyflie import CrazyflieEightLandTask, CrazyflieHoverTask, CrazyfliePathTask
+
+        tasks["cf_hover"] = CrazyflieHoverTask
+        tasks["cf_path"] = CrazyfliePathTask
+        tasks["cf_eight_land"] = CrazyflieEightLandTask
+    except ImportError:
+        pass
+    return tasks
 
 
 __all__ = ["ACTION_NAMES", "ACT_DIM", "OBS_DIM", "FlightTask", "available_tasks"]

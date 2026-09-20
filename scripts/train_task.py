@@ -2,7 +2,9 @@
 
 Usage:
     py -3 scripts/train_task.py
-    py -3 scripts/train_task.py --task hover --steps 8000
+    py -3 scripts/train_task.py --task cf_hover --steps 8000
+    py -3 scripts/train_task.py --task cf_path --steps 16000
+    py -3 scripts/train_task.py --task cf_eight_land --steps 16000
     py -3 scripts/train_task.py --eval
 """
 
@@ -29,7 +31,7 @@ CKPT_DIR = ROOT / "data" / "flight"
 def main() -> None:
     tasks = available_tasks()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--task", choices=sorted(tasks), default="hover")
+    parser.add_argument("--task", choices=sorted(tasks), default="cf_path")
     parser.add_argument("--steps", type=int, default=8_192)
     parser.add_argument("--horizon", type=int, default=512)
     parser.add_argument("--lr", type=float, default=3e-4)
