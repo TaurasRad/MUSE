@@ -37,6 +37,7 @@ def main() -> None:
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--eval", action="store_true")
     parser.add_argument("--ckpt", type=Path, default=None)
+    parser.add_argument("--save-every", type=int, default=50, help="Write a snapshot every N PPO batches.")
     args = parser.parse_args()
     task_cls = tasks[args.task]
     ckpt = args.ckpt or (CKPT_DIR / f"{args.task}_policy.pt")
@@ -58,7 +59,14 @@ def main() -> None:
         print(json.dumps(evaluate(task_cls, policy), indent=2))
         return
 
-    result = train(task_cls, steps=args.steps, horizon=args.horizon, lr=args.lr, ckpt=ckpt)
+    result = train(
+        task_cls,
+        steps=args.steps,
+        horizon=args.horizon,
+        lr=args.lr,
+        ckpt=ckpt,
+        save_every=args.save_every,
+    )
     print("motor pools", json.dumps(result["pools"], indent=2))
 
 

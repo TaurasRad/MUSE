@@ -12,6 +12,23 @@ from torch.optim import Adam
 from .policy import ConnectomeFlightPolicy
 
 
+def checkpoint_payload(policy: ConnectomeFlightPolicy, task_cls, ev: dict | None = None, batch: int | None = None) -> dict:
+    return {
+        "model": policy.state_dict(),
+        "task": task_cls.name,
+        "action_names": list(task_cls.action_names),
+        "eval": ev,
+        "batch": batch,
+    }
+
+
+def save_checkpoint(path: Path, policy: ConnectomeFlightPolicy, task_cls, ev: dict | None = None, batch: int | None = None) -> Path:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(checkpoint_payload(policy, task_cls, ev=ev, batch=batch), path)
+    return path
+
+
 def rollout(task, policy: ConnectomeFlightPolicy, horizon: int) -> dict:
     obs = task.reset()
     keys = ("obs", "act", "logp", "rew", "done", "val")
@@ -122,14 +139,19 @@ def train(
     horizon: int = 512,
     lr: float = 3e-4,
     ckpt: Path | None = None,
+    save_every: int = 50,
 ) -> dict:
     policy = ConnectomeFlightPolicy()
     opt = Adam(policy.parameters(), lr=lr)
     collected = 0
+    n_batch = 0
     best = -1e18
     history = []
     task = task_cls()
     try:
+        if ckpt is not None:
+            snap = save_checkpoint(ckpt.parent / f"{task_cls.name}_batch{n_batch:04d}.pt", policy, task_cls, batch=0)
+            print(f"saved {snap}")
         while collected < steps:
             batch = rollout(task, policy, horizon)
             adv, ret = gae(batch["rew"], batch["done"], batch["val"])
@@ -137,8 +159,9 @@ def train(
             batch["ret"] = ret
             stats = ppo_update(policy, opt, batch)
             collected += horizon
+            n_batch += 1
             ev = evaluate(task_cls, policy, episodes=2)
-            row = {"step": collected, **stats, **ev}
+            row = {"step": collected, "batch": n_batch, **stats, **ev}
             history.append(row)
             extra = ""
             if "path_error" in ev:
@@ -146,26 +169,28 @@ def train(
             if "land_rate" in ev:
                 extra += f"  land {ev['land_rate']:.2f}"
             print(
-                f"step {collected:6d}  loss {stats['loss']:7.3f}  "
+                f"batch {n_batch:4d}  step {collected:6d}  loss {stats['loss']:7.3f}  "
                 f"return {ev['return']:7.2f}  len {ev['length']:6.1f}  z {ev['altitude']:.2f}{extra}"
             )
+            if ckpt is not None and save_every > 0 and n_batch % save_every == 0:
+                snap = save_checkpoint(
+                    ckpt.parent / f"{task_cls.name}_batch{n_batch:04d}.pt",
+                    policy,
+                    task_cls,
+                    ev=ev,
+                    batch=n_batch,
+                )
+                print(f"saved {snap}")
             if ckpt is not None and ev["return"] > best:
                 best = ev["return"]
-                ckpt.parent.mkdir(parents=True, exist_ok=True)
-                torch.save(
-                    {
-                        "model": policy.state_dict(),
-                        "task": task_cls.name,
-                        "action_names": list(task_cls.action_names),
-                        "eval": ev,
-                    },
-                    ckpt,
-                )
+                save_checkpoint(ckpt, policy, task_cls, ev=ev, batch=n_batch)
     finally:
         if hasattr(task, "close"):
             task.close()
     final = evaluate(task_cls, policy, episodes=5)
     if ckpt is not None:
-        print(f"saved {ckpt}")
+        latest = ckpt.parent / f"{task_cls.name}_latest.pt"
+        save_checkpoint(latest, policy, task_cls, ev=final, batch=n_batch)
+        print(f"saved {latest}")
     print(json.dumps(final, indent=2))
     return {"history": history, "eval": final, "pools": policy.motor.pool_sizes()}
