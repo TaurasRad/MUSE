@@ -5,7 +5,9 @@ matplotlib
 seaborn
 networkx
 plotly
+# NVIDIA GPU: py -3 -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
 torch
+torchvision
 gymnasium
 scipy
 transforms3d

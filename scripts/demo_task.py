@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from muse.device import select_device  # noqa: E402
 from muse.policy import ConnectomeFlightPolicy  # noqa: E402
 from muse.tasks import available_tasks  # noqa: E402
 
@@ -72,10 +73,10 @@ def main() -> None:
     args = parser.parse_args()
     task_cls = tasks[args.task]
     task = task_cls(gui=args.gui) if "gui" in task_cls.__init__.__code__.co_varnames else task_cls()
-    policy = ConnectomeFlightPolicy()
+    policy = ConnectomeFlightPolicy().to(select_device("auto"))
     ckpt = args.ckpt or (ROOT / "data" / "flight" / f"{task_cls.name}_policy.pt")
     if ckpt.exists():
-        packed = torch.load(ckpt, map_location="cpu")
+        packed = torch.load(ckpt, map_location=policy.csr_values.device, weights_only=False)
         policy.load_state_dict(packed["model"] if isinstance(packed, dict) and "model" in packed else packed)
         print(f"loaded {ckpt}")
     else:

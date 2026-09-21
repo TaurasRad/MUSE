@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from muse.device import select_device  # noqa: E402
 from muse.policy import ConnectomeFlightPolicy  # noqa: E402
 from muse.rl import evaluate, train  # noqa: E402
 from muse.tasks import available_tasks  # noqa: E402
@@ -40,16 +41,18 @@ def main() -> None:
     parser.add_argument("--ckpt", type=Path, default=None)
     parser.add_argument("--save-every", type=int, default=25, help="Write latest snapshot every N PPO batches.")
     parser.add_argument("--keep-last", type=int, default=0, help="Keep only the newest N batch snapshots; 0 keeps all.")
+    parser.add_argument("--device", default="cuda", help="cuda, cpu, or auto.")
     args = parser.parse_args()
     task_cls = tasks[args.task]
     ckpt = args.ckpt or (CKPT_DIR / f"{args.task}_policy.pt")
     steps = args.epochs * args.horizon if args.epochs else args.steps
+    device = select_device(args.device)
 
     epochs = args.epochs or steps // args.horizon
     print(f"training {task_cls.name}  {epochs} epochs  save every {args.save_every}")
     if args.eval:
-        policy = ConnectomeFlightPolicy()
-        packed = torch.load(ckpt, map_location="cpu")
+        policy = ConnectomeFlightPolicy().to(device)
+        packed = torch.load(ckpt, map_location=device, weights_only=False)
         policy.load_state_dict(packed["model"] if isinstance(packed, dict) and "model" in packed else packed)
         print(json.dumps(evaluate(task_cls, policy), indent=2))
         return
@@ -63,6 +66,7 @@ def main() -> None:
         save_every=args.save_every,
         keep_last=args.keep_last,
         epochs=epochs,
+        device=args.device,
     )
     print("motor pools", json.dumps(result["pools"], indent=2))
 

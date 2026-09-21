@@ -12,6 +12,7 @@ import numpy as np
 import torch
 from torch.optim import Adam
 
+from .device import device_label, select_device
 from .policy import ConnectomeFlightPolicy
 
 ProgressFn = Callable[[int, int], None]
@@ -98,10 +99,10 @@ def rollout(task, policy: ConnectomeFlightPolicy, horizon: int, on_step: Progres
         nxt, reward, done, _ = task.step(action)
         buf["obs"].append(obs)
         buf["act"].append(action)
-        buf["logp"].append(float(logp.detach()))
+        buf["logp"].append(float(logp.detach().cpu()))
         buf["rew"].append(reward)
         buf["done"].append(float(done))
-        buf["val"].append(float(value.detach()))
+        buf["val"].append(float(value.detach().cpu()))
         obs = nxt
         if done:
             obs = task.reset()
@@ -124,11 +125,12 @@ def gae(rew: np.ndarray, done: np.ndarray, val: np.ndarray, gamma: float = 0.99,
 
 
 def ppo_update(policy: ConnectomeFlightPolicy, opt: Adam, batch: dict, clip: float = 0.2) -> dict:
-    obs = torch.as_tensor(batch["obs"], dtype=torch.float32)
-    act = torch.as_tensor(batch["act"], dtype=torch.float32)
-    old_logp = torch.as_tensor(batch["logp"], dtype=torch.float32)
-    adv = torch.as_tensor(batch["adv"], dtype=torch.float32)
-    ret = torch.as_tensor(batch["ret"], dtype=torch.float32)
+    device = policy.csr_values.device
+    obs = torch.as_tensor(batch["obs"], dtype=torch.float32, device=device)
+    act = torch.as_tensor(batch["act"], dtype=torch.float32, device=device)
+    old_logp = torch.as_tensor(batch["logp"], dtype=torch.float32, device=device)
+    adv = torch.as_tensor(batch["adv"], dtype=torch.float32, device=device)
+    ret = torch.as_tensor(batch["ret"], dtype=torch.float32, device=device)
 
     mean, std, value = policy(obs)
     dist = torch.distributions.Normal(mean, std)
@@ -218,9 +220,15 @@ def train(
     save_every: int = 25,
     keep_last: int = 0,
     epochs: int | None = None,
+    device: str | None = "auto",
 ) -> dict:
-    policy = ConnectomeFlightPolicy()
+    torch_device = select_device(device)
+    policy = ConnectomeFlightPolicy().to(torch_device)
     opt = Adam(policy.parameters(), lr=lr)
+    n_syn = int(policy.csr_values.numel())
+    n_train = sum(int(p.numel()) for p in policy.parameters())
+    print(f"device {device_label(torch_device)}")
+    print(f"trainable {n_train}  connectome weights {n_syn}  (unlocked)")
     collected = 0
     n_batch = 0
     best = -1e18
