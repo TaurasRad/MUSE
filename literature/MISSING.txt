@@ -1,0 +1,9 @@
+These five papers from the reading list are not in this folder. They are not openly licensed for redistribution in a public repository.
+
+Borst (2014) Fly visual course control. Nature Reviews Neuroscience. https://doi.org/10.1038/nrn3799
+Kim et al. (2017) Ring attractor dynamics in the Drosophila central brain. Science. https://doi.org/10.1126/science.aal4835
+Modi, Shuai and Turner (2020) The Drosophila mushroom body: from architecture to algorithm. Annual Review of Neuroscience. https://doi.org/10.1146/annurev-neuro-080317-0621333
+de Croon, De Wagter and Seidl (2021) Enhancing optical-flow-based control by learning visual appearance cues. Nature Machine Intelligence. https://doi.org/10.1038/s42256-020-00279-7
+de Croon, Dupeyroux, Fuller and Marshall (2022) Insect-inspired AI for autonomous robots. Science Robotics. https://doi.org/10.1126/scirobotics.abl6334
+
+Namiki 2022 and Wang-Chen NeuroMechFly v2 are the bioRxiv versions. Yu 2025, Hagenaars 2020, and Ferede 2024 are arXiv preprints.
