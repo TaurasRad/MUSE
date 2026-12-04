@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .sensors import OBS_DIM
+from .sensors import OBS_DIM, pack_obs
 
 ACT_DIM = 4  # left amp, right amp, frequency, pitch bias
 
@@ -45,14 +45,12 @@ class FlappingWingHoverEnv:
 
     def observe(self) -> np.ndarray:
         pos, euler, vel, omega = np.split(self.state, 4)
-        return np.concatenate(
-            [
-                pos / 2.0,
-                np.clip(euler, -np.pi, np.pi) / np.pi,
-                vel / 2.0,
-                omega / 8.0,
-            ]
-        ).astype(np.float32)
+        return pack_obs(
+            pos / 2.0,
+            np.clip(euler, -np.pi, np.pi) / np.pi,
+            vel / 2.0,
+            omega / 8.0,
+        )
 
     def step(self, action: np.ndarray) -> tuple[np.ndarray, float, bool, dict]:
         a = np.clip(np.asarray(action, dtype=np.float64), -1.0, 1.0)

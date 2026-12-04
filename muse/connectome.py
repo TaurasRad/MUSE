@@ -38,8 +38,25 @@ W_SYN = 0.275  # mV per synapse, Shiu et al.
 WING_NERVE = r"ADMN|PDMN"
 WING_MN_TYPE = r"(?i)(?:DLMn|DVMn|TTMn|STTMm|hg[0-9]|b[123] MN|i[12] MN|tp[n12]|PSI|tergopleural)"
 FLIGHT_DN_MANC = r"(?i)^(?:DNht|DNut|DNwt|DNnt)"
-FLIGHT_DN_TYPE = r"(?i)^(?:DNp01|DNg0[0-9]|DNg1[0-2]|DNg106)"
+FLIGHT_DN_TYPE = r"(?i)^(?:DNp01|DNp03|DNp06|DNp07|DNp11|DNa03|DNg0[0-9]|DNg1[0-2]|DNg106)"
 VISUAL_TYPE = r"(?i)^(?:HSN|HSE|HSS|VS|VST[12]|VSm)(?:$|[^A-Za-z])"
+# Central complex, mushroom body, and the named loom / steering descending types.
+DECISION_TYPE = (
+    r"(?i)(?:^EPG|^FC2|^PFL|^PFN|^PEG|^PEN|^EL|^Delta7|^hDelta|"
+    r"Kenyon|^KCab|^KCg|^MBON|^PAM|^PPL1|^DAN|^FB\d)"
+)
+PRIORITY_DN_TYPE = r"(?i)^(?:DNp03|DNp06|DNp07|DNp11|DNa03|DNg02)"
+NT_CLASSES = (
+    "acetylcholine",
+    "gaba",
+    "glutamate",
+    "dopamine",
+    "octopamine",
+    "serotonin",
+    "histamine",
+    "tyramine",
+    "other",
+)
 
 
 def nt_sign(name: object) -> int:
@@ -82,8 +99,21 @@ def load_neurotransmitters() -> pd.DataFrame:
     return nt.drop_duplicates("bodyId")[["bodyId", "consensus_nt", "predicted_nt_confidence"]]
 
 
+def transmitter_class_ids(neurons: pd.DataFrame, pre_idx: np.ndarray) -> np.ndarray:
+    """Class id of the presynaptic cell on each edge. Unknown transmitters share one class."""
+    other = len(NT_CLASSES) - 1
+    lookup = {name: i for i, name in enumerate(NT_CLASSES)}
+    if "consensus_nt" not in neurons.columns:
+        sign = neurons["sign"].to_numpy() if "sign" in neurons.columns else np.ones(len(neurons))
+        return np.where(sign[np.asarray(pre_idx)] < 0, lookup["gaba"], lookup["acetylcholine"]).astype(np.int64)
+    raw = neurons["consensus_nt"].fillna("other").astype(str).str.lower()
+    raw = raw.where(~raw.str.contains("glutamate"), "glutamate")
+    codes = raw.map(lambda name: lookup.get(str(name), other)).to_numpy(dtype=np.int64)
+    return codes[np.asarray(pre_idx, dtype=np.int64)]
+
+
 def select_seed_neurons(ann: pd.DataFrame) -> pd.DataFrame:
-    """Wing MNs, flight DNs, visual HS/VS, and wing/haltere sensors."""
+    """Wing MNs, flight DNs, visual HS/VS, wing/haltere sensors, and CX/MB cells."""
     type_s = ann["type"].fillna("").astype(str)
     manc = ann["mancType"].fillna("").astype(str)
     nerve = ann["exitNerve"].fillna("").astype(str)
@@ -106,10 +136,12 @@ def select_seed_neurons(ann: pd.DataFrame) -> pd.DataFrame:
     sensory = subclass.isin(["haltere", "wing"]) | (
         (super_c == "vnc_sensory") & subclass.isin(["haltere", "wing", "campaniform sensilla"])
     )
+    decision = type_s.str.contains(DECISION_TYPE, regex=True)
 
     roles = pd.Series(index=ann.index, dtype=object)
     roles.loc[sensory | visual] = "sensory"
     roles.loc[descending] = "descending"
+    roles.loc[decision] = "decision"
     roles.loc[motor] = "motor"
     seeds = ann.loc[roles.notna()].copy()
     seeds["role"] = roles.loc[seeds.index]
@@ -132,6 +164,8 @@ def expand_one_hop(
     seed_ids: set[int],
     min_weight: int,
     max_extra: int,
+    priority_ids: set[int] | None = None,
+    priority_fraction: float = 0.35,
 ) -> set[int]:
     strong = edges.loc[edges["weight"] >= min_weight]
     partners = pd.concat(
@@ -157,7 +191,41 @@ def expand_one_hop(
         .index.astype(np.int64)
     )
     ranked = [int(b) for b in ranked if b not in seed_ids]
-    return set(ranked[:max_extra])
+    if not priority_ids or max_extra <= 0:
+        return set(ranked[:max_extra])
+
+    reserve = min(max_extra, max(1, int(round(max_extra * priority_fraction))))
+    pri = set(int(b) for b in priority_ids)
+    pre_p = strong["body_pre"].isin(pri)
+    post_p = strong["body_post"].isin(pri)
+    contact_p = pd.concat(
+        [
+            strong.loc[pre_p, ["body_post", "weight"]].rename(columns={"body_post": "body"}),
+            strong.loc[post_p, ["body_pre", "weight"]].rename(columns={"body_pre": "body"}),
+        ],
+        ignore_index=True,
+    )
+    if contact_p.empty:
+        pri_ranked: list[int] = []
+    else:
+        pri_order = (
+            contact_p.groupby("body")["weight"].sum().sort_values(ascending=False).index.astype(np.int64)
+        )
+        pri_ranked = [int(b) for b in pri_order if int(b) not in seed_ids]
+    chosen: list[int] = []
+    seen: set[int] = set()
+    for body in pri_ranked:
+        if len(chosen) >= reserve:
+            break
+        chosen.append(body)
+        seen.add(body)
+    for body in ranked:
+        if len(chosen) >= max_extra:
+            break
+        if body not in seen:
+            chosen.append(body)
+            seen.add(body)
+    return set(chosen)
 
 
 def build_flight_weights(
@@ -177,7 +245,8 @@ def build_flight_weights(
         f"seeds: {len(seed_ids)}  "
         f"(motor {int((seeds.role=='motor').sum())}, "
         f"DN {int((seeds.role=='descending').sum())}, "
-        f"sensory {int((seeds.role=='sensory').sum())})"
+        f"sensory {int((seeds.role=='sensory').sum())}, "
+        f"decision {int((seeds.role=='decision').sum())})"
     )
 
     print("memory-mapping connectome edges...")
@@ -186,7 +255,16 @@ def build_flight_weights(
     hop = hop_table.to_pandas()
     print(f"edges touching seeds: {len(hop):,}")
 
-    extra = expand_one_hop(hop, seed_ids, min_weight=min_weight, max_extra=max_extra)
+    priority = set(seeds.loc[seeds["role"] == "decision", "bodyId"].astype(np.int64))
+    named = seeds["type"].fillna("").astype(str).str.contains(PRIORITY_DN_TYPE, regex=True)
+    priority.update(int(b) for b in seeds.loc[named, "bodyId"].astype(np.int64))
+    extra = expand_one_hop(
+        hop,
+        seed_ids,
+        min_weight=min_weight,
+        max_extra=max_extra,
+        priority_ids=priority,
+    )
     keep = seed_ids | extra
     print(f"subgraph neurons: {len(keep)} (including {len(extra)} one-hop partners)")
 

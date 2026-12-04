@@ -22,9 +22,16 @@ class FlightTask(Protocol):
 
 def available_tasks() -> dict[str, type]:
     from .hover import HoverTask
+    from .loom import LoomTask
+    from .menotaxis import MenotaxisTask
     from .path import PathTask
 
-    tasks: dict[str, type] = {"hover": HoverTask, "path": PathTask}
+    tasks: dict[str, type] = {
+        "hover": HoverTask,
+        "path": PathTask,
+        "menotaxis": MenotaxisTask,
+        "loom": LoomTask,
+    }
     try:
         from .crazyflie import CrazyflieEightLandTask, CrazyflieHoverTask, CrazyfliePathTask
 

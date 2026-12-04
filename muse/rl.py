@@ -63,6 +63,7 @@ def checkpoint_payload(policy: ConnectomeFlightPolicy, task_cls, ev: dict | None
     return {
         "model": policy.state_dict(),
         "task": task_cls.name,
+        "weight_mode": policy.weight_mode,
         "action_names": list(task_cls.action_names),
         "eval": ev,
         "batch": batch,
@@ -91,24 +92,31 @@ def prune_batch_checkpoints(ckpt_dir: Path, task_name: str, keep: int = 0) -> No
 
 
 def rollout(task, policy: ConnectomeFlightPolicy, horizon: int, on_step: ProgressFn | None = None) -> dict:
+    policy.reset_memory()
     obs = task.reset()
-    keys = ("obs", "act", "logp", "rew", "done", "val")
+    keys = ("obs", "act", "prev", "logp", "rew", "done", "val")
     buf = {k: [] for k in keys}
     for t in range(horizon):
+        prev = np.array(policy.prev_action.detach().cpu().numpy(), dtype=np.float32, copy=True).reshape(-1)
         action, logp, _, value = policy.act(obs)
-        nxt, reward, done, _ = task.step(action)
+        action = np.array(action, dtype=np.float32, copy=True)
+        task.saccade_active = bool(policy.saccade_active)
+        nxt, reward, done, info = task.step(action)
+        policy.note_reward(obs, float(info.get("reward_pulse", 0.0)))
         buf["obs"].append(obs)
         buf["act"].append(action)
+        buf["prev"].append(prev)
         buf["logp"].append(float(logp.detach().cpu()))
         buf["rew"].append(reward)
         buf["done"].append(float(done))
         buf["val"].append(float(value.detach().cpu()))
         obs = nxt
         if done:
+            policy.reset_memory()
             obs = task.reset()
         if on_step is not None:
             on_step(t + 1, horizon)
-    return {k: np.asarray(v) for k, v in buf.items()}
+    return {k: np.asarray(v, dtype=np.float32) for k, v in buf.items()}
 
 
 def gae(rew: np.ndarray, done: np.ndarray, val: np.ndarray, gamma: float = 0.99, lam: float = 0.95):
@@ -120,36 +128,144 @@ def gae(rew: np.ndarray, done: np.ndarray, val: np.ndarray, gamma: float = 0.99,
         last = delta + gamma * lam * (1.0 - done[t]) * last
         adv[t] = last
     ret = adv + val
-    adv = (adv - adv.mean()) / (adv.std() + 1e-8)
     return adv, ret
 
 
-def ppo_update(policy: ConnectomeFlightPolicy, opt: Adam, batch: dict, clip: float = 0.2) -> dict:
-    device = policy.csr_values.device
+def _snapshot(opt: Adam, params: list[torch.nn.Parameter]):
+    weights = [(p, p.detach().clone()) for p in params]
+    states = []
+    for p in params:
+        state = opt.state.get(p)
+        if not state:
+            states.append((p, None))
+            continue
+        states.append(
+            (
+                p,
+                {key: value.detach().clone() if torch.is_tensor(value) else value for key, value in state.items()},
+            )
+        )
+    return weights, states
+
+
+def _restore(opt: Adam, weights, states) -> None:
+    with torch.no_grad():
+        for param, saved in weights:
+            param.copy_(saved)
+        for param, state in states:
+            if state is None:
+                opt.state.pop(param, None)
+                continue
+            dest = opt.state[param]
+            for key, value in state.items():
+                if torch.is_tensor(value):
+                    dest[key].copy_(value)
+                else:
+                    dest[key] = value
+
+
+def _kl_step(policy, opt, actor_ids, obs, prev, act, old_logp, target_kl: float) -> float:
+    """Step Adam, shrinking the actor lr until the batch stays inside the KL limit."""
+    from .policy import _squash_log_prob
+
+    params = [p for group in opt.param_groups for p in group["params"] if p.requires_grad]
+    weights, states = _snapshot(opt, params)
+    base_lrs = [group["lr"] for group in opt.param_groups]
+    scales = (1.0, 0.3, 0.1, 0.03, 0.01, 0.003, 0.001)
+    accepted = 0.0
+    kept = None
+    try:
+        for i, scale in enumerate(scales):
+            for group, base in zip(opt.param_groups, base_lrs):
+                actor_group = any(id(p) in actor_ids for p in group["params"])
+                group["lr"] = base * scale if actor_group else base
+            opt.step()
+            with torch.no_grad():
+                mean, std, value = policy(obs, prev)
+                new_logp, dist = _squash_log_prob(mean, std, act)
+                accepted = float((old_logp - new_logp).mean())
+                kept = (new_logp.detach(), value.detach(), dist.entropy().sum(-1).mean().detach())
+            if accepted <= target_kl or i == len(scales) - 1:
+                return accepted, kept
+            _restore(opt, weights, states)
+        return accepted, kept
+    finally:
+        for group, base in zip(opt.param_groups, base_lrs):
+            group["lr"] = base
+
+
+def ppo_update(
+    policy: ConnectomeFlightPolicy,
+    opt: Adam,
+    batch: dict,
+    clip: float = 0.2,
+    ppo_epochs: int = 4,
+    minibatch: int = 256,
+    target_kl: float = 0.03,
+    prior_coef: float = 1e-3,
+) -> dict:
+    from .policy import _squash_log_prob
+
+    device = policy.bio_values.device
     obs = torch.as_tensor(batch["obs"], dtype=torch.float32, device=device)
     act = torch.as_tensor(batch["act"], dtype=torch.float32, device=device)
+    prev = torch.as_tensor(batch["prev"], dtype=torch.float32, device=device)
     old_logp = torch.as_tensor(batch["logp"], dtype=torch.float32, device=device)
     adv = torch.as_tensor(batch["adv"], dtype=torch.float32, device=device)
     ret = torch.as_tensor(batch["ret"], dtype=torch.float32, device=device)
-
-    mean, std, value = policy(obs)
-    dist = torch.distributions.Normal(mean, std)
-    logp = dist.log_prob(act).sum(-1)
-    ratio = (logp - old_logp).exp()
-    clipped = torch.clamp(ratio, 1.0 - clip, 1.0 + clip)
-    policy_loss = -(torch.min(ratio * adv, clipped * adv)).mean()
-    value_loss = torch.nn.functional.mse_loss(value, ret)
-    entropy = dist.entropy().sum(-1).mean()
-    loss = policy_loss + 0.5 * value_loss - 0.02 * entropy
-    opt.zero_grad()
-    loss.backward()
-    torch.nn.utils.clip_grad_norm_(policy.parameters(), 1.0)
-    opt.step()
-    return {
-        "loss": float(loss.detach()),
-        "policy": float(policy_loss.detach()),
-        "value": float(value_loss.detach()),
-    }
+    n = int(obs.shape[0])
+    mb = max(1, min(int(minibatch), n))
+    last = {"policy": 0.0, "value": 0.0, "entropy": 0.0, "kl": 0.0, "prior": 0.0}
+    stopped = False
+    actor_ids = {id(p) for p in policy.actor_parameters()}
+    for _epoch in range(max(1, int(ppo_epochs))):
+        perm = torch.randperm(n, device=device)
+        for start in range(0, n, mb):
+            idx = perm[start : start + mb]
+            adv_mb = adv[idx]
+            adv_mb = (adv_mb - adv_mb.mean()) / (adv_mb.std() + 1e-8)
+            mean, std, value = policy(obs[idx], prev[idx])
+            logp, dist = _squash_log_prob(mean, std, act[idx])
+            ratio = (logp - old_logp[idx]).exp()
+            clipped = torch.clamp(ratio, 1.0 - clip, 1.0 + clip)
+            policy_loss = -(torch.min(ratio * adv_mb, clipped * adv_mb)).mean()
+            value_loss = torch.nn.functional.mse_loss(value, ret[idx])
+            entropy = dist.entropy().sum(-1).mean()
+            prior = policy.weight_prior()
+            loss = policy_loss + 0.5 * value_loss - 0.02 * entropy + prior_coef * prior
+            opt.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(policy.actor_parameters(), 1.0)
+            torch.nn.utils.clip_grad_norm_(policy.critic_parameters(), 1.0)
+            approx_kl, kept = _kl_step(
+                policy, opt, actor_ids, obs[idx], prev[idx], act[idx], old_logp[idx], target_kl
+            )
+            if kept is not None:
+                new_logp, new_value, new_entropy = kept
+                ratio = (new_logp - old_logp[idx]).exp()
+                clipped = torch.clamp(ratio, 1.0 - clip, 1.0 + clip)
+                policy_loss = -(torch.min(ratio * adv_mb, clipped * adv_mb)).mean()
+                value_loss = torch.nn.functional.mse_loss(new_value, ret[idx])
+                entropy = new_entropy
+            last = {
+                "policy": float(policy_loss.detach()),
+                "value": float(value_loss.detach()),
+                "entropy": float(entropy.detach()),
+                "kl": approx_kl,
+                "prior": float(prior.detach()),
+            }
+            if approx_kl > target_kl:
+                stopped = True
+                break
+        if stopped:
+            break
+    with torch.no_grad():
+        _mean, _std, value = policy(obs, prev)
+        resid = ret - value
+        explained = 1.0 - float(resid.var() / (ret.var() + 1e-8))
+    last["explained_variance"] = explained
+    last["loss"] = last["policy"] + 0.5 * last["value"]
+    return last
 
 
 @torch.no_grad()
@@ -164,9 +280,12 @@ def evaluate(
     own_task = task is None
     if own_task:
         task = task_cls()
+    was_training = policy.training
+    policy.eval()
     try:
         max_steps = max(1, int(getattr(task, "max_steps", 1) or 1))
         for i in range(episodes):
+            policy.reset_memory()
             obs = task.reset(seed=2000 + i)
             total = 0.0
             steps = 0
@@ -175,6 +294,7 @@ def evaluate(
             done = False
             while not done:
                 action, _, _, _ = policy.act(obs, deterministic=True)
+                task.saccade_active = bool(policy.saccade_active)
                 obs, reward, done, info = task.step(action)
                 total += reward
                 steps += 1
@@ -196,6 +316,7 @@ def evaluate(
             if on_progress is not None:
                 on_progress((i + 1) / episodes)
     finally:
+        policy.train(was_training)
         if own_task and hasattr(task, "close"):
             task.close()
     out = {
@@ -221,14 +342,33 @@ def train(
     keep_last: int = 0,
     epochs: int | None = None,
     device: str | None = "auto",
+    weight_mode: str = "frozen",
+    init_ckpt: Path | None = None,
+    prior_coef: float = 1e-3,
+    ppo_epochs: int = 4,
+    minibatch: int = 256,
+    target_kl: float = 0.03,
+    critic_lr_mult: float = 3.0,
 ) -> dict:
     torch_device = select_device(device)
-    policy = ConnectomeFlightPolicy().to(torch_device)
-    opt = Adam(policy.parameters(), lr=lr)
-    n_syn = int(policy.csr_values.numel())
-    n_train = sum(int(p.numel()) for p in policy.parameters())
+    if init_ckpt is not None and Path(init_ckpt).exists():
+        packed = torch.load(init_ckpt, map_location=torch_device, weights_only=False)
+        policy = ConnectomeFlightPolicy(weight_mode=weight_mode).to(torch_device)
+        state = packed["model"] if isinstance(packed, dict) and "model" in packed else packed
+        policy.load_state_dict(state)
+    else:
+        policy = ConnectomeFlightPolicy(weight_mode=weight_mode).to(torch_device)
+    policy.train()
+    opt = Adam(
+        [
+            {"params": policy.actor_parameters(), "lr": lr},
+            {"params": policy.critic_parameters(), "lr": lr * critic_lr_mult},
+        ]
+    )
+    n_syn = int(policy.bio_values.numel())
+    n_train = sum(int(p.numel()) for p in policy.parameters() if p.requires_grad)
     print(f"device {device_label(torch_device)}")
-    print(f"trainable {n_train}  connectome weights {n_syn}  (unlocked)")
+    print(f"trainable {n_train}  synapses {n_syn}  weight_mode {policy.weight_mode}")
     collected = 0
     n_batch = 0
     best = -1e18
@@ -249,7 +389,23 @@ def train(
             adv, ret = gae(batch["rew"], batch["done"], batch["val"])
             batch["adv"] = adv
             batch["ret"] = ret
-            stats = ppo_update(policy, opt, batch)
+            stats = ppo_update(
+                policy,
+                opt,
+                batch,
+                ppo_epochs=ppo_epochs,
+                minibatch=minibatch,
+                target_kl=target_kl,
+                prior_coef=prior_coef,
+            )
+            progress.log(
+                "  "
+                + "  ".join(
+                    f"{key} {stats[key]:.4f}"
+                    for key in ("policy", "value", "entropy", "kl", "explained_variance")
+                )
+            )
+            policy.obs_norm.update(torch.as_tensor(batch["obs"], dtype=torch.float32, device=torch_device))
             collected += horizon
             n_batch += 1
 

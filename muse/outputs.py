@@ -20,6 +20,8 @@ _POWER = re.compile(r"(?i)DLMn|DVMn")
 _PITCH = re.compile(r"(?i)TTMn|STTMm|tpn MN|tp[12] MN|tergopleural")
 _YAW = re.compile(r"(?i)^b1 MN")
 _STEER = re.compile(r"(?i)^(?:b[123]|i[12]|iii1|hg[1-4]|hi[12]|hiii2) MN")
+_THRUST_DN = re.compile(r"(?i)DNg02")
+_STEER_DN = re.compile(r"(?i)^(?:DNa03|DNp06|DNp07|DNp11)")
 
 
 def _side_is_right(instance: object, soma_side: object) -> bool:
@@ -61,6 +63,31 @@ def motor_pools(neurons: pd.DataFrame, motor_idx: np.ndarray) -> dict[str, np.nd
     }
 
 
+def descending_pools(neurons: pd.DataFrame, dn_idx: np.ndarray | None = None) -> dict[str, np.ndarray]:
+    """DNg02 sets thrust. Left/right steering descending cells set the turn.
+
+    The search covers the whole subgraph, because a one-hop partner can carry
+    a steering type without the descending role. Muscle pools stay the fallback
+    when a population is absent.
+    """
+    del dn_idx
+    types = neurons["type"].fillna("").astype(str).to_numpy()
+    inst = neurons["instance"].fillna("").astype(str).to_numpy()
+    side = neurons["somaSide"].fillna("").astype(str).to_numpy() if "somaSide" in neurons.columns else np.array([""] * len(neurons))
+    thrust, steer_l, steer_r = [], [], []
+    for i, t in enumerate(types):
+        right = _side_is_right(inst[i], side[i])
+        if _THRUST_DN.search(t):
+            thrust.append(i)
+        elif _STEER_DN.search(t):
+            (steer_r if right else steer_l).append(i)
+    return {
+        "thrust_dn": np.asarray(thrust, dtype=np.int64),
+        "steer_dn_left": np.asarray(steer_l, dtype=np.int64),
+        "steer_dn_right": np.asarray(steer_r, dtype=np.int64),
+    }
+
+
 def _mean_or_zero(h: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
     if idx.numel() == 0:
         return h.new_zeros(h.shape[0])
@@ -77,12 +104,20 @@ class FixedMotorReadout(nn.Module):
         self.scale = nn.Parameter(torch.ones(ACT_DIM))
 
     def forward(self, h: torch.Tensor) -> torch.Tensor:
-        thrust = _mean_or_zero(h, self.power)
-        roll = _mean_or_zero(h, self.steer_right) - _mean_or_zero(h, self.steer_left)
+        if self.thrust_dn.numel():
+            thrust = _mean_or_zero(h, self.thrust_dn)
+        else:
+            thrust = _mean_or_zero(h, self.power)
+        if self.steer_dn_left.numel() or self.steer_dn_right.numel():
+            turn = _mean_or_zero(h, self.steer_dn_right) - _mean_or_zero(h, self.steer_dn_left)
+            roll = turn
+            yaw = turn
+        else:
+            roll = _mean_or_zero(h, self.steer_right) - _mean_or_zero(h, self.steer_left)
+            yaw = _mean_or_zero(h, self.yaw_right) - _mean_or_zero(h, self.yaw_left)
         pitch = _mean_or_zero(h, self.pitch)
-        yaw = _mean_or_zero(h, self.yaw_right) - _mean_or_zero(h, self.yaw_left)
         raw = torch.stack([thrust, roll, pitch, yaw], dim=-1)
-        return torch.tanh(self.scale * raw)
+        return self.scale * raw
 
     def pool_sizes(self) -> dict[str, int]:
         return {
@@ -92,4 +127,7 @@ class FixedMotorReadout(nn.Module):
             "yaw_right": int(self.yaw_right.numel()),
             "steer_left": int(self.steer_left.numel()),
             "steer_right": int(self.steer_right.numel()),
+            "thrust_dn": int(self.thrust_dn.numel()),
+            "steer_dn_left": int(self.steer_dn_left.numel()),
+            "steer_dn_right": int(self.steer_dn_right.numel()),
         }

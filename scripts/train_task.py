@@ -1,10 +1,10 @@
 """Train the fly graph on a named task with fixed (thrust, roll, pitch, yaw) outputs.
 
 Usage:
-    py -3 scripts/train_task.py
-    py -3 scripts/train_task.py --task cf_hover --steps 8000
-    py -3 scripts/train_task.py --task cf_path --steps 16000
-    py -3 scripts/train_task.py --task cf_eight_land --epochs 500
+    py -3 scripts/train_task.py --task hover --weight-mode frozen
+    py -3 scripts/train_task.py --task menotaxis --weight-mode type_scale
+    py -3 scripts/train_task.py --task loom --weight-mode type_scale
+    py -3 scripts/train_task.py --task hover --weight-mode unlocked
     py -3 scripts/train_task.py --eval
 """
 
@@ -22,7 +22,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from muse.device import select_device  # noqa: E402
-from muse.policy import ConnectomeFlightPolicy  # noqa: E402
+from muse.policy import policy_from_checkpoint  # noqa: E402
 from muse.rl import evaluate, train  # noqa: E402
 from muse.tasks import available_tasks  # noqa: E402
 
@@ -37,6 +37,12 @@ def main() -> None:
     parser.add_argument("--epochs", type=int, default=None, help="PPO batches; overrides --steps as epochs*horizon.")
     parser.add_argument("--horizon", type=int, default=512)
     parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--weight-mode", choices=("frozen", "type_scale", "unlocked"), default="frozen")
+    parser.add_argument("--prior", type=float, default=1e-3, help="Pull synapses toward their biological counts.")
+    parser.add_argument("--ppo-epochs", type=int, default=4)
+    parser.add_argument("--minibatch", type=int, default=256)
+    parser.add_argument("--target-kl", type=float, default=0.03)
+    parser.add_argument("--init", type=Path, default=None, help="Warm-start weights from a checkpoint.")
     parser.add_argument("--eval", action="store_true")
     parser.add_argument("--ckpt", type=Path, default=None)
     parser.add_argument("--save-every", type=int, default=25, help="Write latest snapshot every N PPO batches.")
@@ -49,11 +55,10 @@ def main() -> None:
     device = select_device(args.device)
 
     epochs = args.epochs or steps // args.horizon
-    print(f"training {task_cls.name}  {epochs} epochs  save every {args.save_every}")
+    print(f"training {task_cls.name}  {epochs} epochs  {args.weight_mode}  save every {args.save_every}")
     if args.eval:
-        policy = ConnectomeFlightPolicy().to(device)
         packed = torch.load(ckpt, map_location=device, weights_only=False)
-        policy.load_state_dict(packed["model"] if isinstance(packed, dict) and "model" in packed else packed)
+        policy = policy_from_checkpoint(packed, device)
         print(json.dumps(evaluate(task_cls, policy), indent=2))
         return
 
@@ -67,6 +72,12 @@ def main() -> None:
         keep_last=args.keep_last,
         epochs=epochs,
         device=args.device,
+        weight_mode=args.weight_mode,
+        init_ckpt=args.init,
+        prior_coef=args.prior,
+        ppo_epochs=args.ppo_epochs,
+        minibatch=args.minibatch,
+        target_kl=args.target_kl,
     )
     print("motor pools", json.dumps(result["pools"], indent=2))
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 
 from ..outputs import ACTION_NAMES, ACT_DIM
-from ..sensors import OBS_DIM
+from ..sensors import OBS_DIM, pack_obs
 
 GRAVITY = 9.81
 
@@ -129,14 +129,12 @@ class PathTask:
         goal_err_body = rot.T @ (self._goal() - pos)
         wind = self.wind + self.gust
         air_vel_body = rot.T @ (vel - wind)
-        return np.concatenate(
-            [
-                np.clip(goal_err_body / 2.0, -2.0, 2.0),
-                np.clip(euler, -np.pi, np.pi) / np.pi,
-                np.clip(air_vel_body / 2.0, -2.0, 2.0),
-                np.clip(omega / 8.0, -2.0, 2.0),
-            ]
-        ).astype(np.float32)
+        return pack_obs(
+            np.clip(goal_err_body / 2.0, -2.0, 2.0),
+            np.clip(euler, -np.pi, np.pi) / np.pi,
+            np.clip(air_vel_body / 2.0, -2.0, 2.0),
+            np.clip(omega / 8.0, -2.0, 2.0),
+        )
 
     def step(self, action: np.ndarray) -> tuple[np.ndarray, float, bool, dict]:
         a = np.clip(np.asarray(action, dtype=np.float64), -1.0, 1.0)

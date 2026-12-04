@@ -26,13 +26,13 @@ UNTRAINED = "(untrained)"
 def _load_policy(ckpt_name: str):
     import torch
     from muse.device import select_device
-    from muse.policy import ConnectomeFlightPolicy
+    from muse.policy import ConnectomeFlightPolicy, policy_from_checkpoint
 
-    policy = ConnectomeFlightPolicy().to(select_device("auto"))
-    if ckpt_name != UNTRAINED:
-        packed = torch.load(CKPT_DIR / ckpt_name, map_location=policy.csr_values.device, weights_only=False)
-        policy.load_state_dict(packed["model"] if isinstance(packed, dict) and "model" in packed else packed)
-    return policy
+    device = select_device("auto")
+    if ckpt_name == UNTRAINED:
+        return ConnectomeFlightPolicy().to(device)
+    packed = torch.load(CKPT_DIR / ckpt_name, map_location=device, weights_only=False)
+    return policy_from_checkpoint(packed, device)
 
 
 def _checkpoints() -> list[str]:

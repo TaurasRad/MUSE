@@ -1,24 +1,46 @@
-"""Connectome graph with trainable synapse weights and a fixed motor readout."""
+"""Connectome graph with a trainable weight mode and fixed flight circuits."""
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 import numpy as np
 import torch
 from torch import nn
 
-from .connectome import FLIGHT_DIR, load_flight_graph
-from .outputs import ACT_DIM, motor_pools, FixedMotorReadout
-from .sensors import OBS_DIM, SensoryEncoder, sensory_channel_mask
+from .circuits import FlightCircuits
+from .connectome import FLIGHT_DIR, load_flight_graph, transmitter_class_ids
+from .outputs import ACT_DIM, FixedMotorReadout, descending_pools, motor_pools
+from .sensors import (
+    OBS_DIM,
+    RunningObsNorm,
+    SensoryEncoder,
+    _side_sign,
+    bilateral_indices,
+    sensory_channel_mask,
+)
+
+WEIGHT_MODES = ("unlocked", "type_scale", "frozen")
+_SCALE_AT_ONE = math.log(math.e - 1.0)
+
+
+def _squash_log_prob(mean: torch.Tensor, std: torch.Tensor, action: torch.Tensor) -> tuple[torch.Tensor, torch.distributions.Normal]:
+    """Log density of a tanh-squashed diagonal Normal, evaluated at the plant action."""
+    dist = torch.distributions.Normal(mean, std)
+    clipped = action.clamp(-1.0 + 1e-6, 1.0 - 1e-6)
+    pre = 0.5 * (torch.log1p(clipped) - torch.log1p(-clipped))
+    logp = dist.log_prob(pre) - torch.log(1.0 - clipped.pow(2) + 1e-6)
+    return logp.sum(-1), dist
 
 
 class ConnectomeFlightPolicy(nn.Module):
     """Sparse message-passing controller.
 
-    Frozen: which synapses exist, which sensors hit which cells, and which
-    motor pools mean thrust/roll/pitch/yaw.
-    Learned: synapse weights, sensory gains, four pool scales, a critic.
+    `unlocked` trains every synapse. `type_scale` trains one positive scale
+    per presynaptic transmitter class and multiplies the frozen counts.
+    `frozen` trains sensory gains, motor-pool scales, biases, and the critic.
+    A proximal penalty can pull the effective weights back toward count * sign * 0.275.
     """
 
     def __init__(
@@ -28,10 +50,14 @@ class ConnectomeFlightPolicy(nn.Module):
         act_dim: int = ACT_DIM,
         steps: int = 4,
         leak: float = 0.2,
+        weight_mode: str = "frozen",
     ) -> None:
         super().__init__()
+        if weight_mode not in WEIGHT_MODES:
+            raise ValueError(f"weight_mode must be one of {WEIGHT_MODES}")
         packed = load_flight_graph(graph_dir or FLIGHT_DIR)
         npz = packed["npz"]
+        neurons = packed["neurons"]
         data = torch.tensor(npz["data"], dtype=torch.float32)
         indices = torch.tensor(npz["indices"], dtype=torch.int64)
         indptr = torch.tensor(npz["indptr"], dtype=torch.int64)
@@ -42,74 +68,187 @@ class ConnectomeFlightPolicy(nn.Module):
         self.leak = leak
         self.obs_dim = obs_dim
         self.act_dim = act_dim
+        self.weight_mode = weight_mode
+        self.saccade_active = False
 
         counts = (indptr[1:] - indptr[:-1]).to(torch.long)
         rows = torch.repeat_interleave(torch.arange(n, dtype=torch.long), counts)
-        self.csr_values = nn.Parameter(data)
+        self.register_buffer("bio_values", data.clone())
         self.register_buffer("csr_indices", indices)
         self.register_buffer("csr_rows", rows)
+        edge_class = transmitter_class_ids(neurons, np.asarray(npz["indices"]))
+        self.register_buffer("edge_class", torch.tensor(edge_class, dtype=torch.long))
+        n_class = int(self.edge_class.max().item()) + 1 if self.edge_class.numel() else 1
+        self.class_scale = nn.Parameter(torch.full((n_class,), _SCALE_AT_ONE))
+        if weight_mode == "unlocked":
+            self.csr_values = nn.Parameter(data.clone())
+            self.class_scale.requires_grad_(False)
+        else:
+            self.register_buffer("csr_values", data.clone())
+            self.class_scale.requires_grad_(weight_mode == "type_scale")
+
         self.register_buffer("sensory_idx", torch.tensor(npz["sensory_idx"], dtype=torch.long))
         self.register_buffer("motor_idx", torch.tensor(npz["motor_idx"], dtype=torch.long))
+        dn = npz["dn_idx"] if "dn_idx" in npz.files else np.zeros(0, dtype=np.int64)
+        self.register_buffer("dn_idx", torch.tensor(dn, dtype=torch.long))
 
-        mask, groups = sensory_channel_mask(packed["neurons"], npz["sensory_idx"])
-        self.sensory = SensoryEncoder(mask)
+        mask, groups = sensory_channel_mask(neurons, npz["sensory_idx"])
+        side = np.zeros(len(groups), dtype=np.float32)
+        is_hs = np.zeros(len(groups), dtype=np.float32)
+        rows_s = neurons.loc[np.asarray(npz["sensory_idx"])]
+        soma = rows_s["somaSide"].fillna("").astype(str).to_numpy() if "somaSide" in rows_s.columns else np.array([""] * len(groups))
+        for i, group in enumerate(groups):
+            side[i] = _side_sign(soma[i])
+            if group == "visual_hs":
+                is_hs[i] = 1.0
+        self.sensory = SensoryEncoder(mask, side, is_hs)
         self.sensor_groups = list(groups)
-        self.motor = FixedMotorReadout(motor_pools(packed["neurons"], npz["motor_idx"]))
+        pairs = bilateral_indices(neurons, npz["sensory_idx"], groups)
+        for name, ids in pairs.items():
+            self.register_buffer(name, torch.tensor(ids, dtype=torch.long))
+        self.register_buffer("hs_couple", torch.tensor(0.3))
+
+        pools = motor_pools(neurons, npz["motor_idx"])
+        pools.update(descending_pools(neurons, dn))
+        self.motor = FixedMotorReadout(pools)
+        self.circuits = FlightCircuits()
         self.bias = nn.Parameter(torch.zeros(n))
         self.log_std = nn.Parameter(torch.full((act_dim,), -1.2))
+        self.obs_norm = RunningObsNorm(obs_dim)
         self.critic = nn.Sequential(
             nn.Linear(obs_dim, 64),
             nn.Tanh(),
             nn.Linear(64, 1),
         )
+        self.register_buffer("prev_action", torch.zeros(1, act_dim))
 
     def load_state_dict(self, state_dict, *args, **kwargs):
         state = dict(state_dict)
         if "gain" in state:
             base = state.get("csr_values", self.csr_values.detach())
             state["csr_values"] = base * torch.nn.functional.softplus(state.pop("gain"))
-        return super().load_state_dict(state, *args, **kwargs)
+        own = self.state_dict()
+        filtered = {k: v for k, v in state.items() if k in own and tuple(own[k].shape) == tuple(v.shape)}
+        return super().load_state_dict(filtered, strict=False)
 
-    def _sparse_values(self) -> torch.Tensor:
+    def actor_parameters(self) -> list[nn.Parameter]:
+        critic_ids = {id(p) for p in self.critic.parameters()}
+        return [p for p in self.parameters() if p.requires_grad and id(p) not in critic_ids]
+
+    def critic_parameters(self) -> list[nn.Parameter]:
+        return [p for p in self.critic.parameters() if p.requires_grad]
+
+    def synapse_values(self) -> torch.Tensor:
+        if self.weight_mode == "type_scale":
+            scale = torch.nn.functional.softplus(self.class_scale)[self.edge_class]
+            return self.bio_values * scale
+        if self.weight_mode == "frozen":
+            return self.bio_values
         return self.csr_values
 
+    def weight_prior(self) -> torch.Tensor:
+        if self.weight_mode == "frozen":
+            return self.bio_values.new_zeros(())
+        return (self.synapse_values() - self.bio_values).pow(2).mean()
+
+    def reset_memory(self) -> None:
+        self.prev_action.zero_()
+        self.saccade_active = False
+
     def _spmm(self, h: torch.Tensor) -> torch.Tensor:
-        values = self._sparse_values()
+        values = self.synapse_values()
         edge_h = h[:, self.csr_indices] * values.unsqueeze(0)
         out = h.new_zeros(h.shape[0], self.n)
         out.scatter_add_(1, self.csr_rows.unsqueeze(0).expand_as(edge_h), edge_h)
         return out
 
-    def hidden(self, obs: torch.Tensor) -> torch.Tensor:
+    def _bilateral(self, h: torch.Tensor) -> torch.Tensor:
+        if self.hs_left.numel() == 0 or self.hs_right.numel() == 0:
+            return h
+        left = h.index_select(1, self.hs_left).mean(dim=1, keepdim=True)
+        right = h.index_select(1, self.hs_right).mean(dim=1, keepdim=True)
+        onto_left = right
+        onto_right = left
+        if self.h2_right.numel():
+            onto_left = onto_left + h.index_select(1, self.h2_right).mean(dim=1, keepdim=True)
+        if self.h2_left.numel():
+            onto_right = onto_right + h.index_select(1, self.h2_left).mean(dim=1, keepdim=True)
+        extra = torch.zeros_like(h)
+        extra[:, self.hs_left] = self.hs_couple * onto_left
+        extra[:, self.hs_right] = self.hs_couple * onto_right
+        return h + extra
+
+    def hidden(self, obs: torch.Tensor, prev_action: torch.Tensor | None) -> torch.Tensor:
         h = obs.new_zeros(obs.shape[0], self.n)
-        drive = self.sensory(obs) if self.sensory_idx.numel() else None
+        drive = self.sensory(obs, prev_action) if self.sensory_idx.numel() else None
         for _ in range(self.steps):
-            if drive is not None:
-                h = h.index_copy(1, self.sensory_idx, drive)
             incoming = self._spmm(h) + self.bias
             h = (1.0 - self.leak) * torch.tanh(incoming) + self.leak * h
+            if drive is not None:
+                h = h.index_add(1, self.sensory_idx, drive)
+            h = self._bilateral(h)
         return h
 
-    def forward(self, obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        h = self.hidden(obs)
-        mean = self.motor(h)
+    def _align_prev(self, obs: torch.Tensor, prev_action: torch.Tensor | None) -> torch.Tensor:
+        if prev_action is None:
+            prev = self.prev_action
+            if prev.shape[0] == obs.shape[0]:
+                return prev
+            return prev[:1].expand(obs.shape[0], -1)
+        if prev_action.ndim == 1:
+            prev_action = prev_action.unsqueeze(0)
+        return prev_action
+
+    def forward(
+        self,
+        obs: torch.Tensor,
+        prev_action: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        prev = self._align_prev(obs, prev_action)
+        normed = self.obs_norm(obs)
+        h = self.hidden(normed, prev)
+        raw = self.motor(h)
+        shaped = self.circuits(normed)
+        mean = raw * (1.0 - shaped["inhibit"].unsqueeze(-1)) + shaped["add"]
         std = self.log_std.exp().expand_as(mean)
-        value = self.critic(obs).squeeze(-1)
+        value = self.critic(normed).squeeze(-1)
+        flag = shaped["saccade"].detach()
+        self.saccade_active = bool(flag.reshape(-1)[0].item() > 0.5) if flag.numel() else False
         return mean, std, value
+
+    def note_reward(self, obs: np.ndarray, pulse: float) -> None:
+        if pulse <= 0.0:
+            return
+        x = torch.as_tensor(obs, dtype=torch.float32, device=self.bio_values.device).unsqueeze(0)
+        self.circuits.depress(self.obs_norm(x), pulse)
 
     def act(
         self, obs: np.ndarray, deterministic: bool = False
     ) -> tuple[np.ndarray, torch.Tensor, torch.Tensor, torch.Tensor]:
-        x = torch.as_tensor(obs, dtype=torch.float32, device=self.csr_values.device).unsqueeze(0)
-        mean, std, value = self.forward(x)
+        x = torch.as_tensor(obs, dtype=torch.float32, device=self.bio_values.device).unsqueeze(0)
+        mean, std, value = self.forward(x, self.prev_action)
         dist = torch.distributions.Normal(mean, std)
-        action = mean if deterministic else dist.sample()
-        action = action.clamp(-1.0, 1.0)
-        logp = dist.log_prob(action).sum(-1)
+        pre = mean if deterministic else dist.sample()
+        action = torch.tanh(pre)
+        logp, _ = _squash_log_prob(mean, std, action)
         entropy = dist.entropy().sum(-1)
+        self.prev_action.copy_(action.detach().view(1, -1))
         return (
             action.squeeze(0).detach().cpu().numpy(),
             logp.squeeze(0),
             entropy.squeeze(0),
             value.squeeze(0),
         )
+
+
+def policy_from_checkpoint(packed, device: torch.device | str | None = None) -> ConnectomeFlightPolicy:
+    """Build a policy in the checkpoint's weight mode. Old files were unlocked."""
+    state = packed["model"] if isinstance(packed, dict) and "model" in packed else packed
+    mode = "unlocked"
+    if isinstance(packed, dict):
+        mode = str(packed.get("weight_mode", "unlocked"))
+    policy = ConnectomeFlightPolicy(weight_mode=mode)
+    if device is not None:
+        policy = policy.to(device)
+    policy.load_state_dict(state)
+    return policy

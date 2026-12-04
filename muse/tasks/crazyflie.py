@@ -13,7 +13,7 @@ from gym_pybullet_drones.envs.HoverAviary import HoverAviary
 from gym_pybullet_drones.utils.enums import ActionType, DroneModel, ObservationType, Physics
 
 from ..outputs import ACTION_NAMES, ACT_DIM
-from ..sensors import OBS_DIM
+from ..sensors import OBS_DIM, pack_obs
 from .path import _rot_zyx, make_figure8_path
 
 # CF2X mixer: columns are roll, pitch, yaw (from DSLPIDControl).
@@ -126,14 +126,12 @@ class _CrazyflieBase:
         wind = self.wind + self.gust
         goal_err_body = rot.T @ (goal - pos)
         air_vel_body = rot.T @ (vel - wind)
-        return np.concatenate(
-            [
-                np.clip(goal_err_body / 2.0, -2.0, 2.0),
-                np.clip(rpy, -np.pi, np.pi) / np.pi,
-                np.clip(air_vel_body / 2.0, -2.0, 2.0),
-                np.clip(omega / 8.0, -2.0, 2.0),
-            ]
-        ).astype(np.float32)
+        return pack_obs(
+            np.clip(goal_err_body / 2.0, -2.0, 2.0),
+            np.clip(rpy, -np.pi, np.pi) / np.pi,
+            np.clip(air_vel_body / 2.0, -2.0, 2.0),
+            np.clip(omega / 8.0, -2.0, 2.0),
+        )
 
     def _step_plant(self, action: np.ndarray) -> tuple[bool, dict]:
         a = np.clip(np.asarray(action, dtype=np.float64), -1.0, 1.0)
@@ -183,11 +181,12 @@ class CrazyflieHoverTask(_CrazyflieBase):
         done, info = self._step_plant(action)
         pos, rpy, _, _ = self._kin()
         err = float(np.linalg.norm(pos - self.goal))
+        spin_cost = 0.0 if getattr(self, "saccade_active", False) else 0.08 * min(info["spin"], 6.0)
         reward = (
             1.0 * info["upright"]
             - 1.8 * min(abs(pos[2] - 1.0), 2.0)
             - 1.2 * min(info["xy"], 2.0)
-            - 0.08 * min(info["spin"], 6.0)
+            - spin_cost
             - 0.04 * float(np.mean(np.clip(action, -1, 1) ** 2))
         )
         if done and (abs(rpy[0]) > 0.85 or abs(rpy[1]) > 0.85 or pos[2] < 0.05):

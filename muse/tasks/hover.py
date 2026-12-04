@@ -5,9 +5,57 @@ from __future__ import annotations
 import numpy as np
 
 from ..outputs import ACTION_NAMES, ACT_DIM
-from ..sensors import OBS_DIM
+from ..sensors import OBS_DIM, pack_obs
 
 GRAVITY = 9.81
+
+
+def integrate_body(
+    state: np.ndarray,
+    action: np.ndarray,
+    *,
+    mass: float,
+    inertia: np.ndarray,
+    lin_damp: float,
+    ang_damp: float,
+    dt: float,
+) -> tuple[np.ndarray, dict, np.ndarray]:
+    """One step of the simple rigid body used by hover, menotaxis, and loom."""
+    a = np.clip(np.asarray(action, dtype=np.float64), -1.0, 1.0)
+    thrust, roll_cmd, pitch_cmd, yaw_cmd = a
+    pos, euler, vel, omega = np.split(np.asarray(state, dtype=np.float64).copy(), 4)
+    roll, pitch, yaw = euler
+    cr, sr = np.cos(roll), np.sin(roll)
+    cp, sp = np.cos(pitch), np.sin(pitch)
+    cy, sy = np.cos(yaw), np.sin(yaw)
+    rot = np.array(
+        [
+            [cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
+            [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
+            [-sp, cp * sr, cp * cr],
+        ]
+    )
+    body_force = np.array([0.0, 0.0, mass * GRAVITY * (1.0 + 0.55 * thrust)])
+    acc = (rot @ body_force) / mass
+    acc[2] -= GRAVITY
+    acc -= lin_damp * vel
+    torque = np.array([2.2 * roll_cmd, 2.2 * pitch_cmd, 1.4 * yaw_cmd])
+    omega_dot = (torque - ang_damp * omega) / inertia
+    omega = np.clip(omega + omega_dot * dt, -10.0, 10.0)
+    vel = np.clip(vel + acc * dt, -6.0, 6.0)
+    pos = pos + vel * dt
+    euler = (euler + omega * dt + np.pi) % (2 * np.pi) - np.pi
+    new_state = np.concatenate([pos, euler, vel, omega])
+    aux = {
+        "pos": pos,
+        "euler": euler,
+        "vel": vel,
+        "omega": omega,
+        "upright": float(np.cos(roll) * np.cos(pitch)),
+        "xy": float(np.linalg.norm(pos[:2])),
+        "spin": float(np.linalg.norm(omega)),
+    }
+    return new_state, aux, a
 
 
 class HoverTask:
@@ -47,54 +95,36 @@ class HoverTask:
 
     def observe(self) -> np.ndarray:
         pos, euler, vel, omega = np.split(self.state, 4)
-        return np.concatenate(
-            [
-                pos / 2.0,
-                np.clip(euler, -np.pi, np.pi) / np.pi,
-                vel / 2.0,
-                omega / 8.0,
-            ]
-        ).astype(np.float32)
+        return pack_obs(
+            pos / 2.0,
+            np.clip(euler, -np.pi, np.pi) / np.pi,
+            vel / 2.0,
+            omega / 8.0,
+        )
 
     def step(self, action: np.ndarray) -> tuple[np.ndarray, float, bool, dict]:
-        a = np.clip(np.asarray(action, dtype=np.float64), -1.0, 1.0)
-        thrust, roll_cmd, pitch_cmd, yaw_cmd = a
-        pos, euler, vel, omega = np.split(self.state.copy(), 4)
-        roll, pitch, yaw = euler
-
-        cr, sr = np.cos(roll), np.sin(roll)
-        cp, sp = np.cos(pitch), np.sin(pitch)
-        cy, sy = np.cos(yaw), np.sin(yaw)
-        rot = np.array(
-            [
-                [cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
-                [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
-                [-sp, cp * sr, cp * cr],
-            ]
+        state, aux, a = integrate_body(
+            self.state,
+            action,
+            mass=self.mass,
+            inertia=self.inertia,
+            lin_damp=self.lin_damp,
+            ang_damp=self.ang_damp,
+            dt=self.dt,
         )
-        body_force = np.array([0.0, 0.0, self.mass * GRAVITY * (1.0 + 0.55 * thrust)])
-        acc = (rot @ body_force) / self.mass
-        acc[2] -= GRAVITY
-        acc -= self.lin_damp * vel
-        torque = np.array([2.2 * roll_cmd, 2.2 * pitch_cmd, 1.4 * yaw_cmd])
-        omega_dot = (torque - self.ang_damp * omega) / self.inertia
-
-        omega = np.clip(omega + omega_dot * self.dt, -10.0, 10.0)
-        vel = np.clip(vel + acc * self.dt, -6.0, 6.0)
-        pos = pos + vel * self.dt
-        euler = (euler + omega * self.dt + np.pi) % (2 * np.pi) - np.pi
-        self.state = np.concatenate([pos, euler, vel, omega])
+        self.state = state
         self.t += 1
-
-        upright = float(np.cos(roll) * np.cos(pitch))
+        pos = aux["pos"]
+        roll, pitch, _yaw = aux["euler"]
+        upright = aux["upright"]
         alt_err = float(pos[2] - 1.0)
-        xy = float(np.linalg.norm(pos[:2]))
-        spin = float(np.linalg.norm(omega))
+        xy = aux["xy"]
+        spin_cost = 0.0 if getattr(self, "saccade_active", False) else 0.08 * min(aux["spin"], 6.0)
         reward = (
             1.0 * upright
             - 1.8 * min(abs(alt_err), 2.0)
             - 1.2 * min(xy, 2.0)
-            - 0.08 * min(spin, 6.0)
+            - spin_cost
             - 0.04 * float(np.mean(a**2))
         )
         flipped = abs(roll) > 1.15 or abs(pitch) > 1.15 or pos[2] < 0.05

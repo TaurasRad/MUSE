@@ -1,11 +1,16 @@
 """Map drone/body observations onto MaleCNS sensory neurons.
 
-Observation layout (matches FlappingWingHoverEnv.observe):
+Kinematic channels (the plant still owns these):
 
     0:x  1:y  2:z  3:roll  4:pitch  5:yaw  6:vx  7:vy  8:vz  9:wx  10:wy  11:wz
 
-Wiring is frozen (which sensor drives which cell). Only per-connection
-gains and a per-cell bias are learned.
+Context channels the compass, mushroom body, and loom pulse read:
+
+    12:goal heading/pi  13:loom escape sign  14:frontal loom  15:saccade age
+
+HS/VS see optic flow, not Euler angles. Flow is gated by airspeed, so it
+collapses in hover and the haltere rate path is what remains. Wing and
+campaniform cells see airspeed and the previous thrust command.
 """
 
 from __future__ import annotations
@@ -17,9 +22,33 @@ import pandas as pd
 import torch
 from torch import nn
 
-OBS_DIM = 12
-OBS_NAMES = ("x", "y", "z", "roll", "pitch", "yaw", "vx", "vy", "vz", "wx", "wy", "wz")
-X, Y, Z, ROLL, PITCH, YAW, VX, VY, VZ, WX, WY, WZ = range(OBS_DIM)
+KIN_DIM = 12
+GOAL, LOOM_LAT, LOOM_FRONT, LOOM_AGE = 12, 13, 14, 15
+OBS_DIM = 16
+OBS_NAMES = (
+    "x",
+    "y",
+    "z",
+    "roll",
+    "pitch",
+    "yaw",
+    "vx",
+    "vy",
+    "vz",
+    "wx",
+    "wy",
+    "wz",
+    "goal",
+    "loom_lat",
+    "loom_front",
+    "loom_age",
+)
+X, Y, Z, ROLL, PITCH, YAW, VX, VY, VZ, WX, WY, WZ = range(KIN_DIM)
+
+# Columns of the derived sensory feature vector (not the raw observation).
+F_VX, F_VY, F_VZ, F_SPEED, F_HORIZ, F_VERT, F_WX, F_WY, F_WZ, F_THRUST = range(10)
+SCENE_DISTANCE = 1.0
+HOVER_FLOW = 0.15
 
 
 def _side_sign(side: object) -> float:
@@ -27,6 +56,12 @@ def _side_sign(side: object) -> float:
     if text in {"R", "RIGHT"}:
         return -1.0
     return 1.0
+
+
+def _is_right(instance: object, soma_side: object) -> bool:
+    inst = str(instance or "")
+    side = str(soma_side or "").upper()
+    return inst.endswith("_R") or side in {"R", "RIGHT"}
 
 
 def classify_sensory_row(type_name: object, subclass: object, superclass: object) -> str:
@@ -46,10 +81,62 @@ def classify_sensory_row(type_name: object, subclass: object, superclass: object
     return "other"
 
 
+def flow_from_obs(obs: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    """Horizontal flow, vertical flow, airspeed, and angular rate.
+
+    Translational and rotational visual flow share one airspeed gate.
+    At low airspeed the gate shuts and attitude is not available from vision.
+    """
+    vx, vy, vz = obs[:, VX], obs[:, VY], obs[:, VZ]
+    wx, wy, wz = obs[:, WX], obs[:, WY], obs[:, WZ]
+    speed = torch.sqrt(vx * vx + vy * vy + vz * vz + 1e-8)
+    gate = speed / (speed + HOVER_FLOW)
+    horiz = gate * (vy / SCENE_DISTANCE - wz)
+    vert = gate * (vz / SCENE_DISTANCE - wy)
+    return horiz, vert, speed, wx, wy, wz
+
+
+def sensory_features(obs: torch.Tensor, prev_action: torch.Tensor | None) -> torch.Tensor:
+    """12-D features the frozen sensory mask reads. No roll/pitch/yaw angles."""
+    horiz, vert, speed, wx, wy, wz = flow_from_obs(obs)
+    feat = obs.new_zeros(obs.shape[0], KIN_DIM)
+    feat[:, F_VX] = obs[:, VX]
+    feat[:, F_VY] = obs[:, VY]
+    feat[:, F_VZ] = obs[:, VZ]
+    feat[:, F_SPEED] = speed
+    feat[:, F_HORIZ] = horiz
+    feat[:, F_VERT] = vert
+    feat[:, F_WX] = wx
+    feat[:, F_WY] = wy
+    feat[:, F_WZ] = wz
+    if prev_action is not None:
+        feat[:, F_THRUST] = prev_action[:, 0]
+    return feat
+
+
+def pack_obs(
+    *parts: np.ndarray,
+    goal: float | None = None,
+    loom_lat: float = 0.0,
+    loom_front: float = 0.0,
+    loom_age: float = 0.0,
+) -> np.ndarray:
+    """Stack kinematic parts and write the compass / loom context channels."""
+    kin = np.concatenate([np.asarray(p, dtype=np.float32).reshape(-1) for p in parts])
+    obs = np.zeros(OBS_DIM, dtype=np.float32)
+    n = min(KIN_DIM, int(kin.shape[0]))
+    obs[:n] = kin[:n]
+    obs[GOAL] = float(obs[YAW] if goal is None else goal)
+    obs[LOOM_LAT] = float(loom_lat)
+    obs[LOOM_FRONT] = float(loom_front)
+    obs[LOOM_AGE] = float(loom_age)
+    return obs
+
+
 def sensory_channel_mask(neurons: pd.DataFrame, sensory_idx: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Return (n_sensory, 12) ±1 mask and channel-group labels, in sensory_idx order."""
+    """Return (n_sensory, 12) ±1 mask over derived features, plus group labels."""
     rows = neurons.loc[np.asarray(sensory_idx)]
-    mask = np.zeros((len(rows), OBS_DIM), dtype=np.float32)
+    mask = np.zeros((len(rows), KIN_DIM), dtype=np.float32)
     groups = np.empty(len(rows), dtype=object)
     type_s = rows["type"].fillna("").astype(str).to_numpy()
     subclass = rows["subclass"].fillna("").astype(str).to_numpy()
@@ -64,40 +151,115 @@ def sensory_channel_mask(neurons: pd.DataFrame, sensory_idx: np.ndarray) -> tupl
         groups[i] = group
         lr = _side_sign(side[i])
         if group == "visual_hs":
-            # Horizontal system: yaw / sideslip optic flow.
-            mask[i, [VY, YAW, WZ]] = [1.0, 1.0, lr]
+            mask[i, F_HORIZ] = lr
         elif group == "visual_vs":
-            # Vertical system: pitch, altitude rate, roll.
-            mask[i, [VZ, PITCH, WY]] = [1.0, 1.0, 1.0]
-            mask[i, [ROLL, WX]] = [lr, lr]
+            mask[i, F_VERT] = 1.0
+            mask[i, F_WX] = lr
         elif group == "haltere":
-            # Gyro / angular-rate organs.
-            mask[i, [WX, WY, WZ, ROLL, PITCH]] = [lr, 1.0, 1.0, lr, 1.0]
+            mask[i, [F_WX, F_WY, F_WZ]] = [lr, 1.0, 1.0]
         elif group == "wing":
-            # Wing load / airspeed.
-            mask[i, [VX, VZ, Z]] = [1.0, 1.0, 1.0]
+            mask[i, [F_SPEED, F_THRUST]] = [1.0, 1.0]
         elif group == "campaniform":
-            # Cuticular strain; left/right for roll.
-            mask[i, [VX, VZ, WX, ROLL]] = [1.0, 1.0, lr, lr]
+            mask[i, [F_SPEED, F_WX, F_THRUST]] = [1.0, lr, 0.5]
         else:
-            mask[i, [Z, VX, VY, VZ, WX, WY, WZ]] = 1.0
+            mask[i, [F_SPEED, F_WX, F_WY, F_WZ]] = 1.0
     return mask, groups
 
 
-class SensoryEncoder(nn.Module):
-    """Inject observations into connectome sensory cells through a frozen channel mask."""
+def bilateral_indices(
+    neurons: pd.DataFrame,
+    sensory_idx: np.ndarray,
+    groups: np.ndarray,
+) -> dict[str, np.ndarray]:
+    """Graph indices for left/right HS and H2. Coupling uses these, not trained weights."""
+    hs_left: list[int] = []
+    hs_right: list[int] = []
+    idx = np.asarray(sensory_idx)
+    for i, gid in enumerate(idx):
+        if groups[i] != "visual_hs":
+            continue
+        row = neurons.loc[int(gid)]
+        bucket = hs_right if _is_right(row.get("instance", ""), row.get("somaSide", "")) else hs_left
+        bucket.append(int(gid))
 
-    def __init__(self, mask: np.ndarray) -> None:
+    h2_left: list[int] = []
+    h2_right: list[int] = []
+    types = neurons["type"].fillna("").astype(str)
+    for gid, tname in types.items():
+        if not str(tname).upper().startswith("H2"):
+            continue
+        row = neurons.loc[int(gid)]
+        bucket = h2_right if _is_right(row.get("instance", ""), row.get("somaSide", "")) else h2_left
+        bucket.append(int(gid))
+
+    def arr(values: list[int]) -> np.ndarray:
+        return np.asarray(values, dtype=np.int64)
+
+    return {
+        "hs_left": arr(hs_left),
+        "hs_right": arr(hs_right),
+        "h2_left": arr(h2_left),
+        "h2_right": arr(h2_right),
+    }
+
+
+class RunningObsNorm(nn.Module):
+    """Welford normalizer. Updated on rollout observations, frozen during the PPO pass."""
+
+    def __init__(self, dim: int, clip: float = 5.0) -> None:
+        super().__init__()
+        self.register_buffer("mean", torch.zeros(dim))
+        self.register_buffer("var", torch.ones(dim))
+        self.register_buffer("count", torch.tensor(1.0))
+        self.clip = clip
+
+    def update(self, obs: torch.Tensor) -> None:
+        x = obs.detach()
+        if x.ndim == 1:
+            x = x.unsqueeze(0)
+        batch = int(x.shape[0])
+        if batch == 0:
+            return
+        batch_mean = x.mean(dim=0)
+        batch_var = x.var(dim=0, unbiased=False)
+        n = self.count
+        total = n + batch
+        delta = batch_mean - self.mean
+        self.mean.copy_(self.mean + delta * (batch / total))
+        merged = self.var * n + batch_var * batch + delta.pow(2) * n * batch / total
+        self.var.copy_(merged / total)
+        self.count.copy_(total)
+
+    def forward(self, obs: torch.Tensor) -> torch.Tensor:
+        y = (obs - self.mean) / torch.sqrt(self.var + 1e-6)
+        return y.clamp(-self.clip, self.clip)
+
+
+class SensoryEncoder(nn.Module):
+    """Add derived sensory current through a frozen channel mask.
+
+    Gains and per-cell bias train. The efference gain is a fixed buffer:
+    the previous roll and yaw are removed from the ipsilateral HS drive.
+    """
+
+    def __init__(self, mask: np.ndarray, side: np.ndarray, is_hs: np.ndarray) -> None:
         super().__init__()
         mask_t = torch.tensor(mask, dtype=torch.float32)
         self.register_buffer("mask", mask_t)
+        self.register_buffer("side", torch.tensor(side, dtype=torch.float32))
+        self.register_buffer("is_hs", torch.tensor(is_hs, dtype=torch.float32))
+        self.register_buffer("efference", torch.tensor(0.35))
         self.gain = nn.Parameter(torch.ones_like(mask_t))
         self.bias = nn.Parameter(torch.zeros(mask_t.shape[0]))
 
-    def forward(self, obs: torch.Tensor) -> torch.Tensor:
-        # obs: (B, 12)  ->  drive: (B, n_sensory)
-        weights = self.gain * self.mask
-        return torch.tanh(obs @ weights.T + self.bias)
+    def forward(self, obs: torch.Tensor, prev_action: torch.Tensor | None = None) -> torch.Tensor:
+        feat = sensory_features(obs, prev_action)
+        drive = torch.tanh(feat @ (self.gain * self.mask).T + self.bias)
+        if prev_action is not None and self.is_hs.any():
+            turn = prev_action[:, 1] + prev_action[:, 3]
+            copy = self.efference * self.side * self.is_hs * turn.unsqueeze(-1)
+            drive = drive - copy
+        return drive
 
 
 def save_sensor_wiring(

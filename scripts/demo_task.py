@@ -21,7 +21,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from muse.device import select_device  # noqa: E402
-from muse.policy import ConnectomeFlightPolicy  # noqa: E402
+from muse.policy import ConnectomeFlightPolicy, policy_from_checkpoint  # noqa: E402
 from muse.tasks import available_tasks  # noqa: E402
 
 CTRL_HZ = 30.0
@@ -73,14 +73,15 @@ def main() -> None:
     args = parser.parse_args()
     task_cls = tasks[args.task]
     task = task_cls(gui=args.gui) if "gui" in task_cls.__init__.__code__.co_varnames else task_cls()
-    policy = ConnectomeFlightPolicy().to(select_device("auto"))
+    device = select_device("auto")
     ckpt = args.ckpt or (ROOT / "data" / "flight" / f"{task_cls.name}_policy.pt")
     if ckpt.exists():
-        packed = torch.load(ckpt, map_location=policy.csr_values.device, weights_only=False)
-        policy.load_state_dict(packed["model"] if isinstance(packed, dict) and "model" in packed else packed)
-        print(f"loaded {ckpt}")
+        packed = torch.load(ckpt, map_location=device, weights_only=False)
+        policy = policy_from_checkpoint(packed, device)
+        print(f"loaded {ckpt} ({policy.weight_mode})")
     else:
-        print("no checkpoint; using an untrained policy")
+        policy = ConnectomeFlightPolicy().to(device)
+        print("no checkpoint; using an untrained frozen policy")
     slow = args.slow if args.slow is not None else (12.0 if args.gui else 1.0)
     delay = (1.0 / CTRL_HZ) * slow
     if args.gui:
