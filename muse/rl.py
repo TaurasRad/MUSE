@@ -77,6 +77,14 @@ def save_checkpoint(path: Path, policy: ConnectomeFlightPolicy, task_cls, ev: di
     return path
 
 
+def append_history(path: Path, record: dict) -> None:
+    """Append one epoch record. The heavy checkpoints can be pruned; this line stays."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record) + "\n")
+
+
 def prune_batch_checkpoints(ckpt_dir: Path, task_name: str, keep: int = 0) -> None:
     """Optionally drop old `{task}_batch####.pt` files. keep<=0 means keep all."""
     if keep <= 0:
@@ -349,6 +357,8 @@ def train(
     minibatch: int = 256,
     target_kl: float = 0.03,
     critic_lr_mult: float = 3.0,
+    history_path: Path | None = None,
+    run_id: str | None = None,
 ) -> dict:
     torch_device = select_device(device)
     if init_ckpt is not None and Path(init_ckpt).exists():
@@ -414,7 +424,21 @@ def train(
 
             ev = evaluate(task_cls, policy, episodes=2, task=eval_task, on_progress=on_eval)
             progress.render(n_batch, 1.0, "done", force=True)
-            history.append({"step": collected, "batch": n_batch, **stats, **ev})
+            row = {"step": collected, "batch": n_batch, **stats, **ev}
+            history.append(row)
+            if history_path is not None:
+                append_history(
+                    history_path,
+                    {
+                        "run_id": run_id or "",
+                        "task": task_cls.name,
+                        "weight_mode": policy.weight_mode,
+                        "epoch": n_batch,
+                        "kind": "epoch",
+                        "eval_episodes": 2,
+                        **row,
+                    },
+                )
             if ckpt is not None and save_every > 0 and n_batch % save_every == 0:
                 snap = save_checkpoint(
                     ckpt.parent / f"{task_cls.name}_batch{n_batch:04d}.pt",
@@ -438,6 +462,20 @@ def train(
         if hasattr(eval_task, "close"):
             eval_task.close()
     final = evaluate(task_cls, policy, episodes=5)
+    if history_path is not None:
+        append_history(
+            history_path,
+            {
+                **(history[-1] if history else {}),
+                **final,
+                "run_id": run_id or "",
+                "task": task_cls.name,
+                "weight_mode": policy.weight_mode,
+                "epoch": n_batch,
+                "kind": "final",
+                "eval_episodes": 5,
+            },
+        )
     if ckpt is not None:
         latest = ckpt.parent / f"{task_cls.name}_latest.pt"
         save_checkpoint(latest, policy, task_cls, ev=final, batch=n_batch)

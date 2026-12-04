@@ -16,8 +16,9 @@ data/malecns/*.feather
 # Nested L1 git clone; keep the unzipped CSVs instead
 data/l1/larval-drosophila-connectome/
 
-# Local training checkpoints
+# Local training checkpoints and the per-epoch score log
 *.pt
+data/flight/curriculum_history.jsonl
 
 # Local text extracts of the PDFs. The working notes live in literature/WORKING_NOTES.md.
 literature/_extracts/

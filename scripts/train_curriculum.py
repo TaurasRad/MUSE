@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -23,6 +24,7 @@ from muse.rl import train  # noqa: E402
 from muse.tasks import available_tasks  # noqa: E402
 
 CKPT_DIR = ROOT / "data" / "flight"
+HISTORY = CKPT_DIR / "curriculum_history.jsonl"
 STAGES = (
     ("hover", "frozen"),
     ("menotaxis", "type_scale"),
@@ -39,6 +41,7 @@ def main() -> None:
     parser.add_argument("--device", default="cpu")
     args = parser.parse_args()
     tasks = available_tasks()
+    run_id = time.strftime("%Y%m%d-%H%M%S")
     previous: Path | None = None
     for task_name, mode in STAGES:
         task_cls = tasks[task_name]
@@ -57,8 +60,17 @@ def main() -> None:
             weight_mode=mode,
             init_ckpt=previous,
             prior_coef=args.prior,
+            history_path=HISTORY,
+            run_id=run_id,
         )
         previous = ckpt
+    figure = ROOT / "figures" / f"curriculum_{run_id}.png"
+    try:
+        from muse.progress_plot import plot_history
+
+        print(f"figure {plot_history(HISTORY, figure, run_id=run_id)}")
+    except Exception as exc:
+        print(f"progress figure skipped: {exc}")
 
 
 if __name__ == "__main__":
