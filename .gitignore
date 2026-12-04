@@ -18,3 +18,7 @@ data/l1/larval-drosophila-connectome/
 
 # Local training checkpoints
 *.pt
+
+# Local text extracts of the PDFs. The working notes live in literature/WORKING_NOTES.md.
+literature/_extracts/
+literature/_digest/
