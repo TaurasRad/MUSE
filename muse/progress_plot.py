@@ -1,4 +1,4 @@
-"""Draw return, flight length, altitude, and explained variance for one curriculum run."""
+"""Draw checkpoint progress (and AvoidBench metrics when present) for one curriculum run."""
 
 from __future__ import annotations
 
@@ -9,16 +9,22 @@ STAGES = (
     ("hover", "frozen", "Hover, frozen", "#1b4f72"),
     ("menotaxis", "type_scale", "Menotaxis, type scale", "#b9770e"),
     ("loom", "type_scale", "Loom, type scale", "#1e8449"),
+    ("avoidbench", "type_scale", "AvoidBench, type scale", "#7d3c98"),
 )
 
-# Full episode length in the task. A short curve means the body fell.
-EPISODE_LIMIT = {"hover": 250, "menotaxis": 250, "loom": 180}
+# Full episode length in each task. A short curve means the body fell or hit an obstacle.
+EPISODE_LIMIT = {"hover": 250, "menotaxis": 250, "loom": 180, "avoidbench": 400}
 
-PANELS = (
+BASE_PANELS = (
     ("return", "Return", "mean reward over the checkpoint episodes"),
-    ("length", "Episode length", "steps before a fall or the time limit"),
+    ("length", "Episode length", "steps before a finish, collision, or time limit"),
     ("altitude", "Altitude (m)", "mean height; the hover target is 1 m"),
     ("explained_variance", "Explained variance", "1 means the value network matches the return"),
+)
+
+AVOIDBENCH_PANELS = (
+    ("success_rate", "AvoidBench success rate", "fraction of trials reaching the goal within 1 m"),
+    ("relative_end_distance", "AvoidBench relative end distance", "0 at goal, 1 at start (lower is better)"),
 )
 
 
@@ -51,13 +57,21 @@ def plot_history(path: Path, figure: Path, run_id: str | None = None) -> Path:
     if not rows:
         raise ValueError(f"no history rows for run {chosen!r} in {path}")
 
+    has_avoid = any(row.get("success_rate") is not None or row.get("relative_end_distance") is not None for row in rows)
+    panels = BASE_PANELS + AVOIDBENCH_PANELS if has_avoid else BASE_PANELS
+    nrows = 3 if has_avoid else 2
+    height = 10.2 if has_avoid else 7.2
+
+    present_tasks = {str(row.get("task")) for row in rows}
+    stages = [stage for stage in STAGES if stage[0] in present_tasks]
+
     figure = Path(figure)
     figure.parent.mkdir(parents=True, exist_ok=True)
     epochs = [int(row["epoch"]) for row in rows if row.get("epoch") is not None]
     lo, hi = min(epochs), max(epochs)
     pad = 0.45 if lo == hi else 0.25
-    fig, axes = plt.subplots(2, 2, figsize=(10.5, 7.2), constrained_layout=True)
-    for ax, (key, title, ylabel) in zip(axes.ravel(), PANELS):
+    fig, axes = plt.subplots(nrows, 2, figsize=(10.5, height), constrained_layout=True)
+    for ax, (key, title, ylabel) in zip(axes.ravel(), panels):
         ax.set_title(title)
         ax.set_xlabel("Epoch")
         ax.set_ylabel(ylabel)
@@ -66,12 +80,16 @@ def plot_history(path: Path, figure: Path, run_id: str | None = None) -> Path:
         ax.grid(True, axis="y", color="#e6e6e6", zorder=0)
         if key == "altitude":
             ax.axhline(1.0, color="#888888", lw=0.8, ls="--", zorder=1)
-        if key == "explained_variance":
+        elif key in {"explained_variance", "return"}:
             ax.axhline(0.0, color="#888888", lw=0.8, ls="--", zorder=1)
-        if key == "return":
+        elif key == "success_rate":
+            ax.set_ylim(-0.05, 1.05)
+        elif key == "relative_end_distance":
             ax.axhline(0.0, color="#888888", lw=0.8, ls="--", zorder=1)
+            ax.axhline(1.0, color="#888888", lw=0.6, ls=":", zorder=1)
+
         final_labeled = False
-        for task, mode, label, color in STAGES:
+        for task, mode, label, color in stages:
             epoch_rows = [
                 row
                 for row in rows
@@ -96,11 +114,11 @@ def plot_history(path: Path, figure: Path, run_id: str | None = None) -> Path:
                     color=color,
                     marker="o",
                     lw=1.6,
-                    ms=5,
+                    ms=4.5,
                     label=label,
                     zorder=2,
                 )
-            if final_rows and key in {"return", "length", "altitude"}:
+            if final_rows and key != "explained_variance":
                 final_rows.sort(key=lambda row: int(row["epoch"]))
                 if epoch_rows:
                     diamond = "5-episode score" if not final_labeled else None
@@ -119,8 +137,9 @@ def plot_history(path: Path, figure: Path, run_id: str | None = None) -> Path:
                     label=diamond,
                 )
         if key == "length":
-            for task, _mode, _label, color in STAGES:
-                ax.axhline(EPISODE_LIMIT[task], color=color, lw=0.6, ls=":", alpha=0.7, zorder=1)
+            for task, _mode, _label, color in stages:
+                if task in EPISODE_LIMIT:
+                    ax.axhline(EPISODE_LIMIT[task], color=color, lw=0.6, ls=":", alpha=0.7, zorder=1)
         handles, labels = ax.get_legend_handles_labels()
         if handles:
             ax.legend(handles, labels, frameon=False, fontsize=8)

@@ -249,7 +249,7 @@ class SensoryEncoder(nn.Module):
         self.register_buffer("side", torch.tensor(side, dtype=torch.float32))
         self.register_buffer("is_hs", torch.tensor(is_hs, dtype=torch.float32))
         self.register_buffer("efference", torch.tensor(0.35))
-        self.gain = nn.Parameter(torch.ones_like(mask_t))
+        self.gain = nn.Parameter(torch.full_like(mask_t, 0.2))
         self.bias = nn.Parameter(torch.zeros(mask_t.shape[0]))
 
     def forward(self, obs: torch.Tensor, prev_action: torch.Tensor | None = None) -> torch.Tensor:

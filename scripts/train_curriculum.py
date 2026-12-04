@@ -1,12 +1,12 @@
-"""Train frozen hover, then type-scale menotaxis, then type-scale loom.
+"""Train frozen hover, then type-scale menotaxis, then type-scale AvoidBench.
 
 Unlocked synapses stay an ablation:
 
-    py -3 scripts/train_task.py --task hover --weight-mode unlocked
+    py -3 scripts/train_task.py --task avoidbench --weight-mode unlocked
 
 Usage:
     py -3 scripts/train_curriculum.py
-    py -3 scripts/train_curriculum.py --epochs 2 --horizon 64 --device cpu
+    py -3 scripts/train_curriculum.py --epochs 2 --horizon 128 --device cpu
 """
 
 from __future__ import annotations
@@ -28,14 +28,14 @@ HISTORY = CKPT_DIR / "curriculum_history.jsonl"
 STAGES = (
     ("hover", "frozen"),
     ("menotaxis", "type_scale"),
-    ("loom", "type_scale"),
+    ("avoidbench", "type_scale"),
 )
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--epochs", type=int, default=8, help="PPO batches per stage.")
-    parser.add_argument("--horizon", type=int, default=128)
+    parser.add_argument("--horizon", type=int, default=256)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--prior", type=float, default=1e-3)
     parser.add_argument("--device", default="cpu")

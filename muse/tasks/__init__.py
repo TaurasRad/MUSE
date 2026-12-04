@@ -21,6 +21,7 @@ class FlightTask(Protocol):
 
 
 def available_tasks() -> dict[str, type]:
+    from .avoidbench import AvoidBenchTask
     from .hover import HoverTask
     from .loom import LoomTask
     from .menotaxis import MenotaxisTask
@@ -31,6 +32,7 @@ def available_tasks() -> dict[str, type]:
         "path": PathTask,
         "menotaxis": MenotaxisTask,
         "loom": LoomTask,
+        "avoidbench": AvoidBenchTask,
     }
     try:
         from .crazyflie import CrazyflieEightLandTask, CrazyflieHoverTask, CrazyfliePathTask

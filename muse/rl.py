@@ -104,6 +104,7 @@ def rollout(task, policy: ConnectomeFlightPolicy, horizon: int, on_step: Progres
     obs = task.reset()
     keys = ("obs", "act", "prev", "logp", "rew", "done", "val")
     buf = {k: [] for k in keys}
+    done = False
     for t in range(horizon):
         prev = np.array(policy.prev_action.detach().cpu().numpy(), dtype=np.float32, copy=True).reshape(-1)
         action, logp, _, value = policy.act(obs)
@@ -124,14 +125,29 @@ def rollout(task, policy: ConnectomeFlightPolicy, horizon: int, on_step: Progres
             obs = task.reset()
         if on_step is not None:
             on_step(t + 1, horizon)
-    return {k: np.asarray(v, dtype=np.float32) for k, v in buf.items()}
+    last_val = 0.0
+    if not done:
+        with torch.no_grad():
+            x = torch.as_tensor(obs, dtype=torch.float32, device=policy.bio_values.device).unsqueeze(0)
+            _, _, val_t = policy(x, policy.prev_action)
+            last_val = float(val_t.squeeze(0).detach().cpu())
+    out = {k: np.asarray(v, dtype=np.float32) for k, v in buf.items()}
+    out["last_val"] = float(last_val)
+    return out
 
 
-def gae(rew: np.ndarray, done: np.ndarray, val: np.ndarray, gamma: float = 0.99, lam: float = 0.95):
+def gae(
+    rew: np.ndarray,
+    done: np.ndarray,
+    val: np.ndarray,
+    gamma: float = 0.99,
+    lam: float = 0.95,
+    last_val: float = 0.0,
+):
     adv = np.zeros_like(rew, dtype=np.float32)
     last = 0.0
     for t in range(len(rew) - 1, -1, -1):
-        next_v = 0.0 if done[t] else (val[t + 1] if t + 1 < len(val) else 0.0)
+        next_v = 0.0 if done[t] else (val[t + 1] if t + 1 < len(val) else last_val)
         delta = rew[t] + gamma * next_v - val[t]
         last = delta + gamma * lam * (1.0 - done[t]) * last
         adv[t] = last
@@ -285,6 +301,7 @@ def evaluate(
     on_progress: Callable[[float], None] | None = None,
 ) -> dict:
     lengths, returns, altitudes, path_errs, progresses, lands = [], [], [], [], [], []
+    finisheds, collideds, reds, pefs, agvs, energies, rgss, proc_ms = [], [], [], [], [], [], [], []
     own_task = task is None
     if own_task:
         task = task_cls()
@@ -300,10 +317,14 @@ def evaluate(
             zs, perrs, dss = [], [], []
             landed = False
             done = False
+            last_info: dict = {}
             while not done:
+                t0 = time.perf_counter()
                 action, _, _, _ = policy.act(obs, deterministic=True)
+                proc_ms.append((time.perf_counter() - t0) * 1000.0)
                 task.saccade_active = bool(policy.saccade_active)
                 obs, reward, done, info = task.step(action)
+                last_info = info
                 total += reward
                 steps += 1
                 zs.append(info.get("z", 0.0))
@@ -321,6 +342,17 @@ def evaluate(
             path_errs.append(float(np.mean(perrs)) if perrs else 0.0)
             progresses.append(float(np.mean(dss)) if dss else 0.0)
             lands.append(float(landed))
+            if "red" in last_info:
+                fin = bool(last_info.get("finished", False))
+                finisheds.append(float(fin))
+                collideds.append(float(last_info.get("collided", False)))
+                reds.append(float(last_info["red"]))
+                energies.append(float(last_info.get("energy_cost", 0.0)))
+                if "rgs" in last_info:
+                    rgss.append(float(last_info["rgs"]))
+                if fin:
+                    pefs.append(float(last_info.get("pef", 0.0)))
+                    agvs.append(float(last_info.get("agv", 0.0)))
             if on_progress is not None:
                 on_progress((i + 1) / episodes)
     finally:
@@ -337,6 +369,17 @@ def evaluate(
         out["progress"] = float(np.mean(progresses))
     if any(lands) or getattr(task_cls, "name", "") == "cf_eight_land":
         out["land_rate"] = float(np.mean(lands))
+    if reds:
+        out["success_rate"] = float(np.mean(finisheds))
+        out["collision_rate"] = float(np.mean(collideds))
+        out["relative_end_distance"] = float(np.mean(reds))
+        out["energy_cost"] = float(np.mean(energies))
+        out["proc_time_ms"] = float(np.mean(proc_ms)) if proc_ms else 0.0
+        if rgss:
+            out["rgs"] = float(np.mean(rgss))
+        if pefs:
+            out["path_excess_factor"] = float(np.mean(pefs))
+            out["avg_goal_velocity"] = float(np.mean(agvs))
     return out
 
 
@@ -371,7 +414,7 @@ def train(
     policy.train()
     opt = Adam(
         [
-            {"params": policy.actor_parameters(), "lr": lr},
+            *policy.actor_param_groups(lr),
             {"params": policy.critic_parameters(), "lr": lr * critic_lr_mult},
         ]
     )
@@ -396,7 +439,7 @@ def train(
 
             batch = rollout(task, policy, horizon, on_step=on_roll)
             progress.render(epoch, 0.74, "update", force=True)
-            adv, ret = gae(batch["rew"], batch["done"], batch["val"])
+            adv, ret = gae(batch["rew"], batch["done"], batch["val"], last_val=batch.get("last_val", 0.0))
             batch["adv"] = adv
             batch["ret"] = ret
             stats = ppo_update(

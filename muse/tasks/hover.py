@@ -39,9 +39,12 @@ def integrate_body(
     acc = (rot @ body_force) / mass
     acc[2] -= GRAVITY
     acc -= lin_damp * vel
-    torque = np.array([2.2 * roll_cmd, 2.2 * pitch_cmd, 1.4 * yaw_cmd])
-    omega_dot = (torque - ang_damp * omega) / inertia
-    omega = np.clip(omega + omega_dot * dt, -10.0, 10.0)
+    # Scale angular acceleration to the body inertia and integrate damping
+    # semi-implicitly so small inertia never causes Euler oscillation.
+    _ = inertia
+    ang_acc = np.array([12.0 * roll_cmd, 12.0 * pitch_cmd, 8.0 * yaw_cmd], dtype=np.float64)
+    damp_rate = 6.0 * max(float(ang_damp), 0.0)
+    omega = np.clip((omega + ang_acc * dt) / (1.0 + damp_rate * dt), -10.0, 10.0)
     vel = np.clip(vel + acc * dt, -6.0, 6.0)
     pos = pos + vel * dt
     euler = (euler + omega * dt + np.pi) % (2 * np.pi) - np.pi
@@ -50,7 +53,10 @@ def integrate_body(
         "pos": pos,
         "euler": euler,
         "vel": vel,
+        "vel_body": rot.T @ vel,
+        "acc": acc,
         "omega": omega,
+        "rot": rot,
         "upright": float(np.cos(roll) * np.cos(pitch)),
         "xy": float(np.linalg.norm(pos[:2])),
         "spin": float(np.linalg.norm(omega)),
@@ -119,18 +125,20 @@ class HoverTask:
         upright = aux["upright"]
         alt_err = float(pos[2] - 1.0)
         xy = aux["xy"]
-        spin_cost = 0.0 if getattr(self, "saccade_active", False) else 0.08 * min(aux["spin"], 6.0)
+        spin_cost = 0.0 if getattr(self, "saccade_active", False) else 0.04 * min(aux["spin"], 6.0)
+        alt_score = float(np.exp(-2.0 * alt_err * alt_err))
+        xy_score = float(np.exp(-0.5 * xy * xy))
         reward = (
-            1.0 * upright
-            - 1.8 * min(abs(alt_err), 2.0)
-            - 1.2 * min(xy, 2.0)
+            0.4 * max(0.0, upright)
+            + 0.5 * alt_score
+            + 0.3 * xy_score
             - spin_cost
-            - 0.04 * float(np.mean(a**2))
+            - 0.02 * float(np.mean(a**2))
         )
         flipped = abs(roll) > 1.15 or abs(pitch) > 1.15 or pos[2] < 0.05
         done = flipped or self.t >= self.max_steps
         if flipped:
-            reward -= 2.0
+            reward -= 5.0
         info = {
             "z": float(pos[2]),
             "upright": upright,

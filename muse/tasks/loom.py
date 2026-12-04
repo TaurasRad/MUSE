@@ -91,14 +91,14 @@ class LoomTask:
                 reward += 2.0
                 self.resolved = True
                 pulse = 1.0
-            elif abs(lat) > 0.0 and lat * (a[1] + a[3]) > 0.4:
+            elif abs(lat) > 0.0 and lat * (a[3] - a[1]) > 0.4:
                 reward += 2.0
                 self.resolved = True
                 pulse = 1.0
         flipped = abs(roll) > 1.15 or abs(pitch) > 1.15 or pos[2] < 0.05
         done = flipped or self.t >= self.max_steps
         if flipped:
-            reward -= 2.0
+            reward -= 5.0
         info = {
             "z": float(pos[2]),
             "upright": aux["upright"],

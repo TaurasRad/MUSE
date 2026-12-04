@@ -102,6 +102,7 @@ class FixedMotorReadout(nn.Module):
         for name, ids in pools.items():
             self.register_buffer(name, torch.tensor(ids, dtype=torch.long))
         self.scale = nn.Parameter(torch.ones(ACT_DIM))
+        self.bias = nn.Parameter(torch.zeros(ACT_DIM))
 
     def forward(self, h: torch.Tensor) -> torch.Tensor:
         if self.thrust_dn.numel():
@@ -110,14 +111,15 @@ class FixedMotorReadout(nn.Module):
             thrust = _mean_or_zero(h, self.power)
         if self.steer_dn_left.numel() or self.steer_dn_right.numel():
             turn = _mean_or_zero(h, self.steer_dn_right) - _mean_or_zero(h, self.steer_dn_left)
-            roll = turn
+            # Coordinated ENU turn: positive yaw turns left, negative roll banks left.
+            roll = -turn
             yaw = turn
         else:
             roll = _mean_or_zero(h, self.steer_right) - _mean_or_zero(h, self.steer_left)
             yaw = _mean_or_zero(h, self.yaw_right) - _mean_or_zero(h, self.yaw_left)
         pitch = _mean_or_zero(h, self.pitch)
         raw = torch.stack([thrust, roll, pitch, yaw], dim=-1)
-        return self.scale * raw
+        return self.scale * raw + self.bias
 
     def pool_sizes(self) -> dict[str, int]:
         return {

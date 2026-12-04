@@ -42,10 +42,22 @@ class MenotaxisTask:
 
     def observe(self) -> np.ndarray:
         pos, euler, vel, omega = np.split(self.state, 4)
+        roll, pitch, yaw = euler
+        cr, sr = np.cos(roll), np.sin(roll)
+        cp, sp = np.cos(pitch), np.sin(pitch)
+        cy, sy = np.cos(yaw), np.sin(yaw)
+        rot = np.array(
+            [
+                [cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
+                [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
+                [-sp, cp * sr, cp * cr],
+            ]
+        )
+        vel_body = rot.T @ vel
         return pack_obs(
             pos / 2.0,
             np.clip(euler, -np.pi, np.pi) / np.pi,
-            vel / 2.0,
+            vel_body / 2.0,
             omega / 8.0,
             goal=self.goal / np.pi,
         )
@@ -67,11 +79,12 @@ class MenotaxisTask:
         roll, pitch, yaw = aux["euler"]
         direction = np.array([np.cos(self.goal), np.sin(self.goal)])
         progress = float(vel[0] * direction[0] + vel[1] * direction[1])
-        reward = 0.2 + progress - 0.35 * min(abs(float(pos[2]) - 1.0), 2.0)
+        alt_err = float(pos[2] - 1.0)
+        reward = 0.25 * max(0.0, aux["upright"]) + 0.35 * float(np.exp(-2.0 * alt_err * alt_err)) + 0.6 * progress
         flipped = abs(roll) > 1.15 or abs(pitch) > 1.15 or pos[2] < 0.05
         done = flipped or self.t >= self.max_steps
         if flipped:
-            reward -= 2.0
+            reward -= 5.0
         info = {
             "z": float(pos[2]),
             "upright": aux["upright"],

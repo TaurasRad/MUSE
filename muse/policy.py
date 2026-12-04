@@ -135,6 +135,23 @@ class ConnectomeFlightPolicy(nn.Module):
         critic_ids = {id(p) for p in self.critic.parameters()}
         return [p for p in self.parameters() if p.requires_grad and id(p) not in critic_ids]
 
+    def actor_param_groups(self, lr: float) -> list[dict]:
+        """Smaller step on the 9.6k upstream biases/gains so KL line search does not freeze the readout."""
+        fast_ids = {
+            id(self.motor.scale),
+            id(self.motor.bias),
+            id(self.log_std),
+            id(self.class_scale),
+        }
+        fast = [p for p in self.actor_parameters() if id(p) in fast_ids]
+        slow = [p for p in self.actor_parameters() if id(p) not in fast_ids]
+        groups: list[dict] = []
+        if fast:
+            groups.append({"params": fast, "lr": lr * 3.0})
+        if slow:
+            groups.append({"params": slow, "lr": lr * 0.05})
+        return groups
+
     def critic_parameters(self) -> list[nn.Parameter]:
         return [p for p in self.critic.parameters() if p.requires_grad]
 
@@ -208,7 +225,7 @@ class ConnectomeFlightPolicy(nn.Module):
         normed = self.obs_norm(obs)
         h = self.hidden(normed, prev)
         raw = self.motor(h)
-        shaped = self.circuits(normed)
+        shaped = self.circuits(obs)
         mean = raw * (1.0 - shaped["inhibit"].unsqueeze(-1)) + shaped["add"]
         std = self.log_std.exp().expand_as(mean)
         value = self.critic(normed).squeeze(-1)
@@ -220,7 +237,7 @@ class ConnectomeFlightPolicy(nn.Module):
         if pulse <= 0.0:
             return
         x = torch.as_tensor(obs, dtype=torch.float32, device=self.bio_values.device).unsqueeze(0)
-        self.circuits.depress(self.obs_norm(x), pulse)
+        self.circuits.depress(x, pulse)
 
     def act(
         self, obs: np.ndarray, deterministic: bool = False
