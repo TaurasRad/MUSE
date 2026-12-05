@@ -47,15 +47,18 @@ def main() -> None:
     parser.add_argument("--ckpt", type=Path, default=None)
     parser.add_argument("--save-every", type=int, default=25, help="Write latest snapshot every N PPO batches.")
     parser.add_argument("--keep-last", type=int, default=0, help="Keep only the newest N batch snapshots; 0 keeps all.")
+    parser.add_argument("--n-envs", type=int, default=0, help="Parallel envs per rollout (0 = 16 on CUDA, 1 on CPU).")
+    parser.add_argument("--eval-every", type=int, default=1, help="Evaluate every N epochs.")
     parser.add_argument("--device", default="cuda", help="cuda, cpu, or auto.")
     args = parser.parse_args()
     task_cls = tasks[args.task]
     ckpt = args.ckpt or (CKPT_DIR / f"{args.task}_policy.pt")
     steps = args.epochs * args.horizon if args.epochs else args.steps
     device = select_device(args.device)
+    n_envs = args.n_envs if args.n_envs > 0 else (16 if device.type == "cuda" else 1)
 
     epochs = args.epochs or steps // args.horizon
-    print(f"training {task_cls.name}  {epochs} epochs  {args.weight_mode}  save every {args.save_every}")
+    print(f"training {task_cls.name}  {epochs} epochs  {args.weight_mode}  envs {n_envs}  save every {args.save_every}")
     if args.eval:
         packed = torch.load(ckpt, map_location=device, weights_only=False)
         policy = policy_from_checkpoint(packed, device)
@@ -78,6 +81,8 @@ def main() -> None:
         ppo_epochs=args.ppo_epochs,
         minibatch=args.minibatch,
         target_kl=args.target_kl,
+        n_envs=n_envs,
+        eval_every=args.eval_every,
     )
     print("motor pools", json.dumps(result["pools"], indent=2))
 

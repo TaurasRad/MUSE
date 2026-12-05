@@ -80,8 +80,8 @@ class MenotaxisTask:
         direction = np.array([np.cos(self.goal), np.sin(self.goal)])
         progress = float(vel[0] * direction[0] + vel[1] * direction[1])
         alt_err = float(pos[2] - 1.0)
-        reward = 0.25 * max(0.0, aux["upright"]) + 0.35 * float(np.exp(-2.0 * alt_err * alt_err)) + 0.6 * progress
-        flipped = abs(roll) > 1.15 or abs(pitch) > 1.15 or pos[2] < 0.05
+        reward = 0.25 * max(0.0, aux["upright"]) + 0.45 * float(np.exp(-2.0 * alt_err * alt_err)) + 0.6 * progress
+        flipped = abs(roll) > 1.15 or abs(pitch) > 1.15 or pos[2] < 0.05 or pos[2] > 2.6
         done = flipped or self.t >= self.max_steps
         if flipped:
             reward -= 5.0

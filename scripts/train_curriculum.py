@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from muse.device import select_device  # noqa: E402
 from muse.rl import train  # noqa: E402
 from muse.tasks import available_tasks  # noqa: E402
 
@@ -32,36 +33,59 @@ STAGES = (
 )
 
 
+def _parse_stage_epochs(spec: str | None, default_epochs: int) -> list[int]:
+    if not spec:
+        return [default_epochs] * len(STAGES)
+    parts = [int(p.strip()) for p in spec.split(",") if p.strip()]
+    if len(parts) != len(STAGES):
+        raise ValueError(f"--stage-epochs expects {len(STAGES)} comma-separated ints, got {spec!r}")
+    return parts
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--epochs", type=int, default=8, help="PPO batches per stage.")
-    parser.add_argument("--horizon", type=int, default=256)
+    parser.add_argument("--epochs", type=int, default=8, help="PPO batches per stage (overridden by --stage-epochs).")
+    parser.add_argument(
+        "--stage-epochs",
+        default=None,
+        help="Comma-separated epochs for hover,menotaxis,avoidbench (e.g. 200,100,500).",
+    )
+    parser.add_argument("--horizon", type=int, default=512, help="Total rollout steps per epoch across all envs.")
+    parser.add_argument("--n-envs", type=int, default=0, help="Parallel envs per rollout (0 = 16 on CUDA, 1 on CPU).")
+    parser.add_argument("--eval-every", type=int, default=1, help="Evaluate and log every N epochs.")
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--prior", type=float, default=1e-3)
     parser.add_argument("--device", default="cpu")
     args = parser.parse_args()
     tasks = available_tasks()
+    stage_epochs = _parse_stage_epochs(args.stage_epochs, args.epochs)
+    torch_device = select_device(args.device)
+    n_envs = args.n_envs if args.n_envs > 0 else (16 if torch_device.type == "cuda" else 1)
     run_id = time.strftime("%Y%m%d-%H%M%S")
     previous: Path | None = None
-    for task_name, mode in STAGES:
+    for (task_name, mode), n_ep in zip(STAGES, stage_epochs):
+        if n_ep <= 0:
+            continue
         task_cls = tasks[task_name]
         ckpt = CKPT_DIR / f"{task_name}_{mode}_policy.pt"
-        print(f"\n=== {task_name}  {mode} ===")
+        print(f"\n=== {task_name}  {mode}  ({n_ep} epochs) ===")
         train(
             task_cls,
-            steps=args.epochs * args.horizon,
+            steps=n_ep * args.horizon,
             horizon=args.horizon,
             lr=args.lr,
             ckpt=ckpt,
-            save_every=max(1, args.epochs),
+            save_every=max(1, min(25, n_ep)),
             keep_last=1,
-            epochs=args.epochs,
+            epochs=n_ep,
             device=args.device,
             weight_mode=mode,
             init_ckpt=previous,
             prior_coef=args.prior,
             history_path=HISTORY,
             run_id=run_id,
+            n_envs=n_envs,
+            eval_every=args.eval_every,
         )
         previous = ckpt
     figure = ROOT / "figures" / f"curriculum_{run_id}.png"

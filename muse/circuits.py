@@ -72,11 +72,11 @@ class FlightCircuits(nn.Module):
         inhibit = torch.where(active, 0.85 * threat, obs.new_zeros(threat.shape))
         add = obs.new_zeros(obs.shape[0], ACT_DIM)
         # PFL3 comparison drives yaw and a modest coordinated ENU bank (-roll = bank left).
-        # Looming obstacles trigger a banked escape saccade (roll then yaw) plus braking.
+        # Looming obstacles trigger a banked escape saccade plus backward-pitch braking.
         add[:, 1] = -0.25 * turn - 0.85 * lat * (1.0 - age)
-        add[:, 2] = -0.45 * front
+        add[:, 2] = -0.55 * front
         add[:, 3] = 0.85 * turn + 1.25 * lat * (0.35 + 0.65 * age)
-        add[:, 0] = -0.65 * front
+        add[:, 0] = -0.35 * front
         return {"add": add, "inhibit": inhibit, "saccade": active.float()}
 
     @torch.no_grad()

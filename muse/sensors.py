@@ -46,7 +46,7 @@ OBS_NAMES = (
 X, Y, Z, ROLL, PITCH, YAW, VX, VY, VZ, WX, WY, WZ = range(KIN_DIM)
 
 # Columns of the derived sensory feature vector (not the raw observation).
-F_VX, F_VY, F_VZ, F_SPEED, F_HORIZ, F_VERT, F_WX, F_WY, F_WZ, F_THRUST = range(10)
+F_VX, F_VY, F_VZ, F_SPEED, F_HORIZ, F_VERT, F_WX, F_WY, F_WZ, F_THRUST, F_VENTRAL, F_DIV = range(12)
 SCENE_DISTANCE = 1.0
 HOVER_FLOW = 0.15
 
@@ -81,24 +81,36 @@ def classify_sensory_row(type_name: object, subclass: object, superclass: object
     return "other"
 
 
-def flow_from_obs(obs: torch.Tensor) -> tuple[torch.Tensor, ...]:
+def flow_from_obs(obs: torch.Tensor, raw_obs: torch.Tensor | None = None) -> tuple[torch.Tensor, ...]:
     """Horizontal flow, vertical flow, airspeed, and angular rate.
 
     Translational and rotational visual flow share one airspeed gate.
-    At low airspeed the gate shuts and attitude is not available from vision.
+    Ground-relative distance comes from raw altitude so ventral flow scales as 1 / z.
     """
     vx, vy, vz = obs[:, VX], obs[:, VY], obs[:, VZ]
     wx, wy, wz = obs[:, WX], obs[:, WY], obs[:, WZ]
     speed = torch.sqrt(vx * vx + vy * vy + vz * vz + 1e-8)
     gate = speed / (speed + HOVER_FLOW)
-    horiz = gate * (vy / SCENE_DISTANCE - wz)
-    vert = gate * (vz / SCENE_DISTANCE - wy)
+    src = obs if raw_obs is None else raw_obs
+    height = (2.0 * src[:, Z]).clamp(0.2, 3.0)
+    horiz = gate * (vy / height - wz)
+    vert = gate * (vz / height - wy)
     return horiz, vert, speed, wx, wy, wz
 
 
-def sensory_features(obs: torch.Tensor, prev_action: torch.Tensor | None) -> torch.Tensor:
+def sensory_features(
+    obs: torch.Tensor,
+    prev_action: torch.Tensor | None,
+    raw_obs: torch.Tensor | None = None,
+) -> torch.Tensor:
     """12-D features the frozen sensory mask reads. No roll/pitch/yaw angles."""
-    horiz, vert, speed, wx, wy, wz = flow_from_obs(obs)
+    horiz, vert, speed, wx, wy, wz = flow_from_obs(obs, raw_obs=raw_obs)
+    src = obs if raw_obs is None else raw_obs
+    height = (2.0 * src[:, Z]).clamp(0.2, 3.0)
+    raw_speed = torch.sqrt(src[:, VX].pow(2) + src[:, VY].pow(2) + src[:, VZ].pow(2) + 1e-8)
+    # Ventral optic flow (v / z) and vertical divergence (vz / z) give a biological height cue.
+    ventral = ((0.35 + raw_speed) / height - 1.0).clamp(-3.0, 3.0)
+    div = (src[:, VZ] / height).clamp(-3.0, 3.0)
     feat = obs.new_zeros(obs.shape[0], KIN_DIM)
     feat[:, F_VX] = obs[:, VX]
     feat[:, F_VY] = obs[:, VY]
@@ -111,6 +123,8 @@ def sensory_features(obs: torch.Tensor, prev_action: torch.Tensor | None) -> tor
     feat[:, F_WZ] = wz
     if prev_action is not None:
         feat[:, F_THRUST] = prev_action[:, 0]
+    feat[:, F_VENTRAL] = ventral
+    feat[:, F_DIV] = div
     return feat
 
 
@@ -153,8 +167,7 @@ def sensory_channel_mask(neurons: pd.DataFrame, sensory_idx: np.ndarray) -> tupl
         if group == "visual_hs":
             mask[i, F_HORIZ] = lr
         elif group == "visual_vs":
-            mask[i, F_VERT] = 1.0
-            mask[i, F_WX] = lr
+            mask[i, [F_VERT, F_WX, F_VENTRAL, F_DIV]] = [1.0, lr, 1.0, 1.0]
         elif group == "haltere":
             mask[i, [F_WX, F_WY, F_WZ]] = [lr, 1.0, 1.0]
         elif group == "wing":
@@ -252,8 +265,13 @@ class SensoryEncoder(nn.Module):
         self.gain = nn.Parameter(torch.full_like(mask_t, 0.2))
         self.bias = nn.Parameter(torch.zeros(mask_t.shape[0]))
 
-    def forward(self, obs: torch.Tensor, prev_action: torch.Tensor | None = None) -> torch.Tensor:
-        feat = sensory_features(obs, prev_action)
+    def forward(
+        self,
+        obs: torch.Tensor,
+        prev_action: torch.Tensor | None = None,
+        raw_obs: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        feat = sensory_features(obs, prev_action, raw_obs=raw_obs)
         drive = torch.tanh(feat @ (self.gain * self.mask).T + self.bias)
         if prev_action is not None and self.is_hs.any():
             turn = prev_action[:, 1] + prev_action[:, 3]

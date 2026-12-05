@@ -348,8 +348,17 @@ class AvoidBenchTask:
         goal_rel_body = rot.T @ goal_rel_world
         goal_bearing = math.atan2(float(goal_rel_world[1]), float(goal_rel_world[0]))
         lat, front, age, _clear = self._looming(pos, float(euler[2]), vel_body)
+        # Keep channel Z as pos[2] / 2.0 (same as hover/menotaxis) so ventral flow reads height.
+        pos_chan = np.array(
+            [
+                float(np.clip(goal_rel_body[0] / 5.0, -2.0, 2.0)),
+                float(np.clip(goal_rel_body[1] / 5.0, -2.0, 2.0)),
+                float(np.clip(pos[2] / 2.0, 0.0, 2.0)),
+            ],
+            dtype=np.float32,
+        )
         return pack_obs(
-            np.clip(goal_rel_body / 5.0, -2.0, 2.0),
+            pos_chan,
             np.clip(euler, -math.pi, math.pi) / math.pi,
             np.clip(vel_body / 2.0, -3.0, 3.0),
             np.clip(omega / 8.0, -2.0, 2.0),

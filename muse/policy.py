@@ -23,6 +23,8 @@ from .sensors import (
 
 WEIGHT_MODES = ("unlocked", "type_scale", "frozen")
 _SCALE_AT_ONE = math.log(math.e - 1.0)
+LOG_STD_MIN = -2.0
+LOG_STD_MAX = -0.8
 
 
 def _squash_log_prob(mean: torch.Tensor, std: torch.Tensor, action: torch.Tensor) -> tuple[torch.Tensor, torch.distributions.Normal]:
@@ -136,21 +138,28 @@ class ConnectomeFlightPolicy(nn.Module):
         return [p for p in self.parameters() if p.requires_grad and id(p) not in critic_ids]
 
     def actor_param_groups(self, lr: float) -> list[dict]:
-        """Smaller step on the 9.6k upstream biases/gains so KL line search does not freeze the readout."""
+        """Separate readout/transmitter scales, action std, and the 9.6k upstream gains/biases."""
         fast_ids = {
             id(self.motor.scale),
             id(self.motor.bias),
-            id(self.log_std),
             id(self.class_scale),
         }
+        std_id = id(self.log_std)
         fast = [p for p in self.actor_parameters() if id(p) in fast_ids]
-        slow = [p for p in self.actor_parameters() if id(p) not in fast_ids]
+        std_params = [p for p in self.actor_parameters() if id(p) == std_id]
+        slow = [p for p in self.actor_parameters() if id(p) not in fast_ids and id(p) != std_id]
         groups: list[dict] = []
         if fast:
             groups.append({"params": fast, "lr": lr * 3.0})
+        if std_params:
+            groups.append({"params": std_params, "lr": lr * 0.25})
         if slow:
             groups.append({"params": slow, "lr": lr * 0.05})
         return groups
+
+    def clamp_log_std(self, lo: float = LOG_STD_MIN, hi: float = LOG_STD_MAX) -> None:
+        with torch.no_grad():
+            self.log_std.clamp_(lo, hi)
 
     def critic_parameters(self) -> list[nn.Parameter]:
         return [p for p in self.critic.parameters() if p.requires_grad]
@@ -195,9 +204,14 @@ class ConnectomeFlightPolicy(nn.Module):
         extra[:, self.hs_right] = self.hs_couple * onto_right
         return h + extra
 
-    def hidden(self, obs: torch.Tensor, prev_action: torch.Tensor | None) -> torch.Tensor:
+    def hidden(
+        self,
+        obs: torch.Tensor,
+        prev_action: torch.Tensor | None,
+        raw_obs: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         h = obs.new_zeros(obs.shape[0], self.n)
-        drive = self.sensory(obs, prev_action) if self.sensory_idx.numel() else None
+        drive = self.sensory(obs, prev_action, raw_obs=raw_obs) if self.sensory_idx.numel() else None
         for _ in range(self.steps):
             incoming = self._spmm(h) + self.bias
             h = (1.0 - self.leak) * torch.tanh(incoming) + self.leak * h
@@ -223,14 +237,15 @@ class ConnectomeFlightPolicy(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         prev = self._align_prev(obs, prev_action)
         normed = self.obs_norm(obs)
-        h = self.hidden(normed, prev)
+        h = self.hidden(normed, prev, raw_obs=obs)
         raw = self.motor(h)
         shaped = self.circuits(obs)
         mean = raw * (1.0 - shaped["inhibit"].unsqueeze(-1)) + shaped["add"]
-        std = self.log_std.exp().expand_as(mean)
+        std = self.log_std.clamp(LOG_STD_MIN, LOG_STD_MAX).exp().expand_as(mean)
         value = self.critic(normed).squeeze(-1)
-        flag = shaped["saccade"].detach()
-        self.saccade_active = bool(flag.reshape(-1)[0].item() > 0.5) if flag.numel() else False
+        flag = shaped["saccade"].detach().reshape(-1)
+        self._last_saccade = flag
+        self.saccade_active = bool(flag[0].item() > 0.5) if flag.numel() else False
         return mean, std, value
 
     def note_reward(self, obs: np.ndarray, pulse: float) -> None:
@@ -255,6 +270,29 @@ class ConnectomeFlightPolicy(nn.Module):
             logp.squeeze(0),
             entropy.squeeze(0),
             value.squeeze(0),
+        )
+
+    @torch.no_grad()
+    def act_batch(
+        self,
+        obs_batch: np.ndarray,
+        prev_action: torch.Tensor,
+        deterministic: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, torch.Tensor]:
+        """Batched forward/sample across N parallel environments on the active device."""
+        x = torch.as_tensor(obs_batch, dtype=torch.float32, device=self.bio_values.device)
+        mean, std, value = self.forward(x, prev_action)
+        dist = torch.distributions.Normal(mean, std)
+        pre = mean if deterministic else dist.sample()
+        action = torch.tanh(pre)
+        logp, _ = _squash_log_prob(mean, std, action)
+        saccade = (self._last_saccade > 0.5).cpu().numpy()
+        return (
+            action.detach().cpu().numpy().astype(np.float32, copy=True),
+            logp.detach().cpu().numpy().astype(np.float32, copy=True),
+            value.detach().cpu().numpy().astype(np.float32, copy=True),
+            saccade,
+            action.detach(),
         )
 
 

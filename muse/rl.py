@@ -155,6 +155,92 @@ def gae(
     return adv, ret
 
 
+class _VecRollout:
+    """Keep N parallel task instances and per-env previous actions across epochs."""
+
+    def __init__(self, task_cls, n_envs: int, device: torch.device, act_dim: int) -> None:
+        self.tasks = [task_cls() for _ in range(max(1, int(n_envs)))]
+        self.n_envs = len(self.tasks)
+        self.device = device
+        self.obs = np.stack([t.reset() for t in self.tasks], axis=0).astype(np.float32)
+        self.prev = torch.zeros(self.n_envs, act_dim, dtype=torch.float32, device=device)
+
+    def collect(
+        self,
+        policy: ConnectomeFlightPolicy,
+        steps_per_env: int,
+        gamma: float = 0.99,
+        lam: float = 0.95,
+        on_step: ProgressFn | None = None,
+    ) -> dict:
+        n = self.n_envs
+        obs_dim = self.obs.shape[1]
+        act_dim = int(self.prev.shape[1])
+        obs_b = np.empty((steps_per_env, n, obs_dim), dtype=np.float32)
+        act_b = np.empty((steps_per_env, n, act_dim), dtype=np.float32)
+        prev_b = np.empty((steps_per_env, n, act_dim), dtype=np.float32)
+        logp_b = np.empty((steps_per_env, n), dtype=np.float32)
+        rew_b = np.empty((steps_per_env, n), dtype=np.float32)
+        done_b = np.empty((steps_per_env, n), dtype=np.float32)
+        val_b = np.empty((steps_per_env, n), dtype=np.float32)
+
+        for t in range(steps_per_env):
+            prev_np = self.prev.detach().cpu().numpy().astype(np.float32, copy=True)
+            actions, logps, vals, saccades, next_prev = policy.act_batch(self.obs, self.prev)
+            obs_b[t] = self.obs
+            act_b[t] = actions
+            prev_b[t] = prev_np
+            logp_b[t] = logps
+            val_b[t] = vals
+            self.prev = next_prev
+
+            for i, task in enumerate(self.tasks):
+                task.saccade_active = bool(saccades[i])
+                nxt, reward, done, info = task.step(actions[i])
+                pulse = float(info.get("reward_pulse", 0.0))
+                if pulse > 0.0:
+                    policy.note_reward(self.obs[i], pulse)
+                rew_b[t, i] = float(reward)
+                done_b[t, i] = float(done)
+                if done:
+                    self.obs[i] = task.reset()
+                    self.prev[i].zero_()
+                else:
+                    self.obs[i] = nxt
+            if on_step is not None:
+                on_step((t + 1) * n, steps_per_env * n)
+
+        with torch.no_grad():
+            x = torch.as_tensor(self.obs, dtype=torch.float32, device=self.device)
+            _, _, last_v_t = policy(x, self.prev)
+            last_vals = last_v_t.detach().cpu().numpy().astype(np.float32)
+
+        adv_b = np.empty_like(rew_b)
+        ret_b = np.empty_like(rew_b)
+        for i in range(n):
+            adv_i, ret_i = gae(rew_b[:, i], done_b[:, i], val_b[:, i], gamma=gamma, lam=lam, last_val=float(last_vals[i]))
+            adv_b[:, i] = adv_i
+            ret_b[:, i] = ret_i
+
+        total = steps_per_env * n
+        return {
+            "obs": obs_b.reshape(total, obs_dim),
+            "act": act_b.reshape(total, act_dim),
+            "prev": prev_b.reshape(total, act_dim),
+            "logp": logp_b.reshape(total),
+            "rew": rew_b.reshape(total),
+            "done": done_b.reshape(total),
+            "val": val_b.reshape(total),
+            "adv": adv_b.reshape(total),
+            "ret": ret_b.reshape(total),
+        }
+
+    def close(self) -> None:
+        for task in self.tasks:
+            if hasattr(task, "close"):
+                task.close()
+
+
 def _snapshot(opt: Adam, params: list[torch.nn.Parameter]):
     weights = [(p, p.detach().clone()) for p in params]
     states = []
@@ -227,6 +313,7 @@ def ppo_update(
     minibatch: int = 256,
     target_kl: float = 0.03,
     prior_coef: float = 1e-3,
+    ent_coef: float = 0.002,
 ) -> dict:
     from .policy import _squash_log_prob
 
@@ -256,7 +343,7 @@ def ppo_update(
             value_loss = torch.nn.functional.mse_loss(value, ret[idx])
             entropy = dist.entropy().sum(-1).mean()
             prior = policy.weight_prior()
-            loss = policy_loss + 0.5 * value_loss - 0.02 * entropy + prior_coef * prior
+            loss = policy_loss + 0.5 * value_loss - ent_coef * entropy + prior_coef * prior
             opt.zero_grad()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(policy.actor_parameters(), 1.0)
@@ -264,6 +351,7 @@ def ppo_update(
             approx_kl, kept = _kl_step(
                 policy, opt, actor_ids, obs[idx], prev[idx], act[idx], old_logp[idx], target_kl
             )
+            policy.clamp_log_std()
             if kept is not None:
                 new_logp, new_value, new_entropy = kept
                 ratio = (new_logp - old_logp[idx]).exp()
@@ -402,6 +490,8 @@ def train(
     critic_lr_mult: float = 3.0,
     history_path: Path | None = None,
     run_id: str | None = None,
+    n_envs: int = 1,
+    eval_every: int = 1,
 ) -> dict:
     torch_device = select_device(device)
     if init_ckpt is not None and Path(init_ckpt).exists():
@@ -409,6 +499,8 @@ def train(
         policy = ConnectomeFlightPolicy(weight_mode=weight_mode).to(torch_device)
         state = packed["model"] if isinstance(packed, dict) and "model" in packed else packed
         policy.load_state_dict(state)
+        # Keep stage handoff exploration moderate even if the previous stage drifted.
+        policy.clamp_log_std(hi=-1.0)
     else:
         policy = ConnectomeFlightPolicy(weight_mode=weight_mode).to(torch_device)
     policy.train()
@@ -418,30 +510,32 @@ def train(
             {"params": policy.critic_parameters(), "lr": lr * critic_lr_mult},
         ]
     )
+    n_envs = max(1, int(n_envs))
+    steps_per_env = max(1, int(horizon) // n_envs)
+    batch_steps = steps_per_env * n_envs
     n_syn = int(policy.bio_values.numel())
     n_train = sum(int(p.numel()) for p in policy.parameters() if p.requires_grad)
-    print(f"device {device_label(torch_device)}")
+    print(f"device {device_label(torch_device)}  envs {n_envs}  batch {batch_steps}")
     print(f"trainable {n_train}  synapses {n_syn}  weight_mode {policy.weight_mode}")
     collected = 0
     n_batch = 0
     best = -1e18
     history = []
-    total_epochs = epochs if epochs is not None else max(1, (steps + horizon - 1) // horizon)
+    total_epochs = epochs if epochs is not None else max(1, (steps + batch_steps - 1) // batch_steps)
+    target_steps = total_epochs * batch_steps if epochs is not None else steps
     progress = TrainProgress(total_epochs)
-    task = task_cls()
+    vec = _VecRollout(task_cls, n_envs=n_envs, device=torch_device, act_dim=policy.act_dim)
     eval_task = task_cls()
+    last_ev: dict = {}
     try:
-        while collected < steps:
+        while collected < target_steps:
             epoch = n_batch + 1
 
             def on_roll(step: int, total: int, epoch: int = epoch) -> None:
                 progress.render(epoch, 0.72 * step / total, f"rollout {step}/{total}")
 
-            batch = rollout(task, policy, horizon, on_step=on_roll)
+            batch = vec.collect(policy, steps_per_env, on_step=on_roll)
             progress.render(epoch, 0.74, "update", force=True)
-            adv, ret = gae(batch["rew"], batch["done"], batch["val"], last_val=batch.get("last_val", 0.0))
-            batch["adv"] = adv
-            batch["ret"] = ret
             stats = ppo_update(
                 policy,
                 opt,
@@ -459,17 +553,22 @@ def train(
                 )
             )
             policy.obs_norm.update(torch.as_tensor(batch["obs"], dtype=torch.float32, device=torch_device))
-            collected += horizon
+            collected += batch_steps
             n_batch += 1
 
-            def on_eval(frac: float, epoch: int = epoch) -> None:
-                progress.render(epoch, 0.74 + 0.26 * frac, f"eval {frac:.0%}")
+            do_eval = (eval_every <= 1) or (n_batch % eval_every == 0) or (collected >= target_steps)
+            if do_eval:
+                def on_eval(frac: float, epoch: int = epoch) -> None:
+                    progress.render(epoch, 0.74 + 0.26 * frac, f"eval {frac:.0%}")
 
-            ev = evaluate(task_cls, policy, episodes=2, task=eval_task, on_progress=on_eval)
+                ev = evaluate(task_cls, policy, episodes=2, task=eval_task, on_progress=on_eval)
+                last_ev = ev
+            else:
+                ev = last_ev
             progress.render(n_batch, 1.0, "done", force=True)
             row = {"step": collected, "batch": n_batch, **stats, **ev}
             history.append(row)
-            if history_path is not None:
+            if history_path is not None and do_eval:
                 append_history(
                     history_path,
                     {
@@ -495,13 +594,12 @@ def train(
                 prune_batch_checkpoints(ckpt.parent, task_cls.name, keep=keep_last)
                 keep_msg = "all" if keep_last <= 0 else str(keep_last)
                 progress.log(f"saved {snap.name}  latest {latest.name}  keep {keep_msg}")
-            if ckpt is not None and ev["return"] > best:
+            if ckpt is not None and do_eval and ev and ev["return"] > best:
                 best = ev["return"]
                 save_checkpoint(ckpt, policy, task_cls, ev=ev, batch=n_batch)
     finally:
         progress.close()
-        if hasattr(task, "close"):
-            task.close()
+        vec.close()
         if hasattr(eval_task, "close"):
             eval_task.close()
     final = evaluate(task_cls, policy, episodes=5)
