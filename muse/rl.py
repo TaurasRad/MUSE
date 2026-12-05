@@ -561,12 +561,13 @@ def train(
             collected += batch_steps
             n_batch += 1
 
+            eval_episodes = 5 if getattr(task_cls, "name", "") == "avoidbench" else 2
             do_eval = (eval_every <= 1) or (n_batch % eval_every == 0) or (collected >= target_steps)
             if do_eval:
                 def on_eval(frac: float, epoch: int = epoch) -> None:
                     progress.render(epoch, 0.74 + 0.26 * frac, f"eval {frac:.0%}")
 
-                ev = evaluate(task_cls, policy, episodes=2, task=eval_task, on_progress=on_eval)
+                ev = evaluate(task_cls, policy, episodes=eval_episodes, task=eval_task, on_progress=on_eval)
                 last_ev = ev
             else:
                 ev = last_ev
@@ -582,7 +583,7 @@ def train(
                         "weight_mode": policy.weight_mode,
                         "epoch": n_batch,
                         "kind": "epoch",
-                        "eval_episodes": 2,
+                        "eval_episodes": eval_episodes,
                         **row,
                     },
                 )
@@ -607,7 +608,8 @@ def train(
         vec.close()
         if hasattr(eval_task, "close"):
             eval_task.close()
-    final = evaluate(task_cls, policy, episodes=5)
+    final_episodes = 10 if getattr(task_cls, "name", "") == "avoidbench" else 5
+    final = evaluate(task_cls, policy, episodes=final_episodes)
     if history_path is not None:
         append_history(
             history_path,
@@ -619,7 +621,7 @@ def train(
                 "weight_mode": policy.weight_mode,
                 "epoch": n_batch,
                 "kind": "final",
-                "eval_episodes": 5,
+                "eval_episodes": final_episodes,
             },
         )
     if ckpt is not None:
