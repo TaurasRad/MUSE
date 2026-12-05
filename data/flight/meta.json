@@ -16,8 +16,11 @@
   },
   "sensor_groups": {
     "campaniform": 175,
+    "dn_loom": 13,
+    "dn_steer": 33,
     "haltere": 205,
-    "visual_hs": 6,
+    "visual_hs": 10,
+    "visual_loom": 38,
     "visual_vs": 34,
     "wing": 46
   }

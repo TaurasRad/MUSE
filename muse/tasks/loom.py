@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 
 from ..outputs import ACTION_NAMES, ACT_DIM
-from ..sensors import OBS_DIM, pack_obs
+from ..sensors import EYE_CENTER, EYE_SECTORS, OBS_DIM, pack_obs
 from .hover import integrate_body
 
 
@@ -59,6 +59,17 @@ class LoomTask:
     def observe(self) -> np.ndarray:
         pos, euler, vel, omega = np.split(self.state, 4)
         lat, front, age = self._cue()
+        eye = np.zeros(EYE_SECTORS, dtype=np.float32)
+        if front > 0.0:
+            eye[EYE_CENTER] = front
+            eye[EYE_CENTER - 1] = 0.7 * front
+            eye[EYE_CENTER + 1] = 0.7 * front
+        elif lat > 0.0:
+            # Escape left => obstacle looming in the right eye.
+            eye[EYE_CENTER + 1 :] = np.array([1.0, 0.8, 0.5, 0.25], dtype=np.float32) * lat
+        elif lat < 0.0:
+            # Escape right => obstacle looming in the left eye.
+            eye[:EYE_CENTER] = np.array([0.25, 0.5, 0.8, 1.0], dtype=np.float32) * (-lat)
         return pack_obs(
             pos / 2.0,
             np.clip(euler, -np.pi, np.pi) / np.pi,
@@ -67,6 +78,7 @@ class LoomTask:
             loom_lat=lat,
             loom_front=front,
             loom_age=age,
+            eye=eye,
         )
 
     def step(self, action: np.ndarray) -> tuple[np.ndarray, float, bool, dict]:

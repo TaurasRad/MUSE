@@ -64,6 +64,7 @@ def checkpoint_payload(policy: ConnectomeFlightPolicy, task_cls, ev: dict | None
         "model": policy.state_dict(),
         "task": task_cls.name,
         "weight_mode": policy.weight_mode,
+        "circuit_mode": policy.circuit_mode,
         "action_names": list(task_cls.action_names),
         "eval": ev,
         "batch": batch,
@@ -482,6 +483,7 @@ def train(
     epochs: int | None = None,
     device: str | None = "auto",
     weight_mode: str = "frozen",
+    circuit_mode: str = "learnable",
     init_ckpt: Path | None = None,
     prior_coef: float = 1e-3,
     ppo_epochs: int = 4,
@@ -496,13 +498,13 @@ def train(
     torch_device = select_device(device)
     if init_ckpt is not None and Path(init_ckpt).exists():
         packed = torch.load(init_ckpt, map_location=torch_device, weights_only=False)
-        policy = ConnectomeFlightPolicy(weight_mode=weight_mode).to(torch_device)
+        policy = ConnectomeFlightPolicy(weight_mode=weight_mode, circuit_mode=circuit_mode).to(torch_device)
         state = packed["model"] if isinstance(packed, dict) and "model" in packed else packed
         policy.load_state_dict(state)
         # Keep stage handoff exploration moderate even if the previous stage drifted.
         policy.clamp_log_std(hi=-1.0)
     else:
-        policy = ConnectomeFlightPolicy(weight_mode=weight_mode).to(torch_device)
+        policy = ConnectomeFlightPolicy(weight_mode=weight_mode, circuit_mode=circuit_mode).to(torch_device)
     policy.train()
     opt = Adam(
         [
@@ -516,7 +518,10 @@ def train(
     n_syn = int(policy.bio_values.numel())
     n_train = sum(int(p.numel()) for p in policy.parameters() if p.requires_grad)
     print(f"device {device_label(torch_device)}  envs {n_envs}  batch {batch_steps}")
-    print(f"trainable {n_train}  synapses {n_syn}  weight_mode {policy.weight_mode}")
+    print(
+        f"trainable {n_train}  synapses {n_syn}  weight_mode {policy.weight_mode}"
+        f"  circuit_mode {policy.circuit_mode}  sensory {int(policy.sensory_idx.numel())}"
+    )
     collected = 0
     n_batch = 0
     best = -1e18

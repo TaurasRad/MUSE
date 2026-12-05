@@ -1,4 +1,4 @@
-"""Connectome graph with a trainable weight mode and fixed flight circuits."""
+"""Connectome graph with trainable weight modes, compound-eye sensory drive, and learnable circuit arbitration."""
 
 from __future__ import annotations
 
@@ -18,10 +18,12 @@ from .sensors import (
     SensoryEncoder,
     _side_sign,
     bilateral_indices,
+    expanded_sensory_indices,
     sensory_channel_mask,
 )
 
 WEIGHT_MODES = ("unlocked", "type_scale", "frozen")
+CIRCUIT_MODES = ("learnable", "fixed", "off")
 _SCALE_AT_ONE = math.log(math.e - 1.0)
 LOG_STD_MIN = -2.0
 LOG_STD_MAX = -0.8
@@ -37,88 +39,111 @@ def _squash_log_prob(mean: torch.Tensor, std: torch.Tensor, action: torch.Tensor
 
 
 class ConnectomeFlightPolicy(nn.Module):
-    """Sparse message-passing controller.
+    """Sparse MaleCNS message-passing controller with compound-eye vision.
 
     `unlocked` trains every synapse. `type_scale` trains one positive scale
     per presynaptic transmitter class and multiplies the frozen counts.
     `frozen` trains sensory gains, motor-pool scales, biases, and the critic.
-    A proximal penalty can pull the effective weights back toward count * sign * 0.275.
+    `circuit_mode` controls how the auxiliary compass/emergency circuits blend
+    with the MaleCNS connectome (`learnable` by default, or `fixed` / `off`).
     """
 
     def __init__(
         self,
         graph_dir: Path | None = None,
+        steps: int = 3,
         obs_dim: int = OBS_DIM,
         act_dim: int = ACT_DIM,
-        steps: int = 4,
-        leak: float = 0.2,
-        weight_mode: str = "frozen",
+        weight_mode: str = "type_scale",
+        circuit_mode: str = "learnable",
     ) -> None:
         super().__init__()
         if weight_mode not in WEIGHT_MODES:
-            raise ValueError(f"weight_mode must be one of {WEIGHT_MODES}")
+            raise ValueError(f"weight_mode must be one of {WEIGHT_MODES}, got {weight_mode!r}")
+        if circuit_mode not in CIRCUIT_MODES:
+            raise ValueError(f"circuit_mode must be one of {CIRCUIT_MODES}, got {circuit_mode!r}")
         packed = load_flight_graph(graph_dir or FLIGHT_DIR)
         npz = packed["npz"]
         neurons = packed["neurons"]
-        data = torch.tensor(npz["data"], dtype=torch.float32)
-        indices = torch.tensor(npz["indices"], dtype=torch.int64)
-        indptr = torch.tensor(npz["indptr"], dtype=torch.int64)
-        n = int(len(indptr) - 1)
+        indptr = npz["indptr"].astype(np.int64)
+        indices = npz["indices"].astype(np.int64)
+        data = npz["data"].astype(np.float32)
 
+        n = len(indptr) - 1
+        rows = np.repeat(np.arange(n, dtype=np.int64), np.diff(indptr))
         self.n = n
         self.steps = steps
-        self.leak = leak
         self.obs_dim = obs_dim
         self.act_dim = act_dim
         self.weight_mode = weight_mode
+        self.circuit_mode = circuit_mode
+        self.leak = 0.5
+
+        edge_class = transmitter_class_ids(neurons, indices)
+        n_classes = int(edge_class.max()) + 1 if len(edge_class) else 1
+
+        self.register_buffer("csr_rows", torch.tensor(rows, dtype=torch.long))
+        self.register_buffer("csr_indices", torch.tensor(indices, dtype=torch.long))
+        self.register_buffer("bio_values", torch.tensor(data, dtype=torch.float32))
+        self.register_buffer("edge_class", torch.tensor(edge_class, dtype=torch.long))
+
+        if weight_mode == "unlocked":
+            self.csr_values = nn.Parameter(torch.tensor(data, dtype=torch.float32))
+            self.register_buffer("class_scale", torch.full((n_classes,), _SCALE_AT_ONE))
+        elif weight_mode == "type_scale":
+            self.register_buffer("csr_values", torch.tensor(data, dtype=torch.float32))
+            self.class_scale = nn.Parameter(torch.full((n_classes,), _SCALE_AT_ONE))
+        else:
+            self.register_buffer("csr_values", torch.tensor(data, dtype=torch.float32))
+            self.register_buffer("class_scale", torch.full((n_classes,), _SCALE_AT_ONE))
+
+        # Expand sensory drive to include all MaleCNS visual projection/OL cells and
+        # visuomotor target DNs (DNp loom + DNa/DNg steering).
+        expanded_idx = expanded_sensory_indices(neurons, npz["sensory_idx"])
+        self.register_buffer("sensory_idx", torch.tensor(expanded_idx, dtype=torch.long))
+        self.register_buffer("motor_left", torch.tensor(npz["motor_left_idx"], dtype=torch.long))
+        self.register_buffer("motor_right", torch.tensor(npz["motor_right_idx"], dtype=torch.long))
+        self.register_buffer("motor_idx", torch.tensor(npz["motor_idx"], dtype=torch.long))
+
+        mask, groups = sensory_channel_mask(neurons, expanded_idx)
+        self.sensory_groups = groups
+        rows_s = neurons.loc[expanded_idx]
+        if "somaSide" in rows_s.columns:
+            side_col = rows_s["somaSide"].fillna(rows_s.get("rootSide", "")).fillna("")
+        else:
+            side_col = np.full(len(rows_s), "")
+        side_s = np.asarray([_side_sign(v) for v in side_col], dtype=np.float32)
+        is_hs = np.asarray([1.0 if g == "visual_hs" else 0.0 for g in groups], dtype=np.float32)
+        self.sensory = SensoryEncoder(mask, side_s, is_hs)
+
+        pairs = bilateral_indices(neurons, expanded_idx, groups)
+        for key, vals in pairs.items():
+            self.register_buffer(key, torch.tensor(vals, dtype=torch.long))
+        self.register_buffer("hs_couple", torch.tensor(0.2))
         self.saccade_active = False
 
-        counts = (indptr[1:] - indptr[:-1]).to(torch.long)
-        rows = torch.repeat_interleave(torch.arange(n, dtype=torch.long), counts)
-        self.register_buffer("bio_values", data.clone())
-        self.register_buffer("csr_indices", indices)
-        self.register_buffer("csr_rows", rows)
-        edge_class = transmitter_class_ids(neurons, np.asarray(npz["indices"]))
-        self.register_buffer("edge_class", torch.tensor(edge_class, dtype=torch.long))
-        n_class = int(self.edge_class.max().item()) + 1 if self.edge_class.numel() else 1
-        self.class_scale = nn.Parameter(torch.full((n_class,), _SCALE_AT_ONE))
-        if weight_mode == "unlocked":
-            self.csr_values = nn.Parameter(data.clone())
-            self.class_scale.requires_grad_(False)
-        else:
-            self.register_buffer("csr_values", data.clone())
-            self.class_scale.requires_grad_(weight_mode == "type_scale")
-
-        self.register_buffer("sensory_idx", torch.tensor(npz["sensory_idx"], dtype=torch.long))
-        self.register_buffer("motor_idx", torch.tensor(npz["motor_idx"], dtype=torch.long))
-        dn = npz["dn_idx"] if "dn_idx" in npz.files else np.zeros(0, dtype=np.int64)
-        self.register_buffer("dn_idx", torch.tensor(dn, dtype=torch.long))
-
-        mask, groups = sensory_channel_mask(neurons, npz["sensory_idx"])
-        side = np.zeros(len(groups), dtype=np.float32)
-        is_hs = np.zeros(len(groups), dtype=np.float32)
-        rows_s = neurons.loc[np.asarray(npz["sensory_idx"])]
-        soma = rows_s["somaSide"].fillna("").astype(str).to_numpy() if "somaSide" in rows_s.columns else np.array([""] * len(groups))
-        for i, group in enumerate(groups):
-            side[i] = _side_sign(soma[i])
-            if group == "visual_hs":
-                is_hs[i] = 1.0
-        self.sensory = SensoryEncoder(mask, side, is_hs)
-        self.sensor_groups = list(groups)
-        pairs = bilateral_indices(neurons, npz["sensory_idx"], groups)
-        for name, ids in pairs.items():
-            self.register_buffer(name, torch.tensor(ids, dtype=torch.long))
-        self.register_buffer("hs_couple", torch.tensor(0.3))
-
         pools = motor_pools(neurons, npz["motor_idx"])
-        pools.update(descending_pools(neurons, dn))
+        self.dn_pools = descending_pools(neurons, npz["dn_idx"] if "dn_idx" in npz else None)
+        pools.update(self.dn_pools)
         self.motor = FixedMotorReadout(pools)
         self.circuits = FlightCircuits()
+
+        if circuit_mode == "learnable":
+            # Sigmoid-gated blend: PPO can dial compass assist & emergency reflex up or down
+            # as the MaleCNS connectome learns full visuomotor navigation.
+            self.compass_logit = nn.Parameter(torch.tensor(0.4))
+            self.reflex_logit = nn.Parameter(torch.tensor(0.0))
+        else:
+            self.register_buffer("compass_logit", torch.tensor(0.4))
+            self.register_buffer("reflex_logit", torch.tensor(0.0))
+
         self.bias = nn.Parameter(torch.zeros(n))
         self.log_std = nn.Parameter(torch.full((act_dim,), -1.2))
         self.obs_norm = RunningObsNorm(obs_dim)
         self.critic = nn.Sequential(
-            nn.Linear(obs_dim, 64),
+            nn.Linear(obs_dim, 96),
+            nn.Tanh(),
+            nn.Linear(96, 64),
             nn.Tanh(),
             nn.Linear(64, 1),
         )
@@ -138,19 +163,32 @@ class ConnectomeFlightPolicy(nn.Module):
         return [p for p in self.parameters() if p.requires_grad and id(p) not in critic_ids]
 
     def actor_param_groups(self, lr: float) -> list[dict]:
-        """Separate readout/transmitter scales, action std, and the 9.6k upstream gains/biases."""
+        """Separate readout/transmitter/arbitration scales, visuomotor sensory gains, action std, and core biases."""
         fast_ids = {
             id(self.motor.scale),
             id(self.motor.bias),
             id(self.class_scale),
+            id(self.compass_logit),
+            id(self.reflex_logit),
+        }
+        sensory_ids = {
+            id(self.sensory.gain),
+            id(self.sensory.bias),
         }
         std_id = id(self.log_std)
         fast = [p for p in self.actor_parameters() if id(p) in fast_ids]
+        sensory = [p for p in self.actor_parameters() if id(p) in sensory_ids]
         std_params = [p for p in self.actor_parameters() if id(p) == std_id]
-        slow = [p for p in self.actor_parameters() if id(p) not in fast_ids and id(p) != std_id]
+        slow = [
+            p
+            for p in self.actor_parameters()
+            if id(p) not in fast_ids and id(p) not in sensory_ids and id(p) != std_id
+        ]
         groups: list[dict] = []
         if fast:
             groups.append({"params": fast, "lr": lr * 3.0})
+        if sensory:
+            groups.append({"params": sensory, "lr": lr * 1.0})
         if std_params:
             groups.append({"params": std_params, "lr": lr * 0.25})
         if slow:
@@ -239,11 +277,22 @@ class ConnectomeFlightPolicy(nn.Module):
         normed = self.obs_norm(obs)
         h = self.hidden(normed, prev, raw_obs=obs)
         raw = self.motor(h)
-        shaped = self.circuits(obs)
-        mean = raw * (1.0 - shaped["inhibit"].unsqueeze(-1)) + shaped["add"]
+        if self.circuit_mode == "off":
+            mean = raw
+            flag = obs.new_zeros(obs.shape[0])
+        else:
+            shaped = self.circuits(obs)
+            if self.circuit_mode == "learnable":
+                c_gain = torch.sigmoid(self.compass_logit)
+                r_gain = torch.sigmoid(self.reflex_logit)
+            else:
+                c_gain = 1.0
+                r_gain = 1.0
+            inhibit = r_gain * shaped["inhibit"]
+            mean = raw * (1.0 - inhibit.unsqueeze(-1)) + c_gain * shaped["compass"] + r_gain * shaped["reflex"]
+            flag = shaped["saccade"].detach().reshape(-1)
         std = self.log_std.clamp(LOG_STD_MIN, LOG_STD_MAX).exp().expand_as(mean)
         value = self.critic(normed).squeeze(-1)
-        flag = shaped["saccade"].detach().reshape(-1)
         self._last_saccade = flag
         self.saccade_active = bool(flag[0].item() > 0.5) if flag.numel() else False
         return mean, std, value
@@ -300,9 +349,11 @@ def policy_from_checkpoint(packed, device: torch.device | str | None = None) -> 
     """Build a policy in the checkpoint's weight mode. Old files were unlocked."""
     state = packed["model"] if isinstance(packed, dict) and "model" in packed else packed
     mode = "unlocked"
+    circuit_mode = "learnable"
     if isinstance(packed, dict):
         mode = str(packed.get("weight_mode", "unlocked"))
-    policy = ConnectomeFlightPolicy(weight_mode=mode)
+        circuit_mode = str(packed.get("circuit_mode", "learnable"))
+    policy = ConnectomeFlightPolicy(weight_mode=mode, circuit_mode=circuit_mode)
     if device is not None:
         policy = policy.to(device)
     policy.load_state_dict(state)

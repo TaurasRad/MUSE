@@ -10,9 +10,10 @@ environment metrics from Yu, de Croon, and De Wagter (ICRA 2023, AvoidBench):
     - Energy Cost (EC): integral of ||jerk||_2 dt
     - Relative Gap Size (RGS): (r_poisson - 2 * r_obs) / (2 * r_drone)
 
-The connectome sees the scene through the existing 16-D biological channels:
-body-frame optic flow, haltere rates, compass goal bearing, and retinal looming
-from the nearest cylinders in the forward field of view.
+The connectome perceives the arena through a 9-sector compound-eye horizontal
+retinal array (+90 deg left to -90 deg right) cast against all cylinders and
+room boundaries, alongside body-frame optic flow, ventral height flow, haltere
+angular rates, and egocentric compass goal bearing.
 """
 
 from __future__ import annotations
@@ -23,8 +24,14 @@ import math
 import numpy as np
 
 from ..outputs import ACTION_NAMES, ACT_DIM
-from ..sensors import OBS_DIM, pack_obs
+from ..sensors import EYE_ANGLES, EYE_CENTER, EYE_SECTORS, OBS_DIM, pack_obs
 from .hover import integrate_body
+
+# Three sub-rays per ommatidial sector (+/- 7.5 deg) so narrow pillars never slip between rays.
+_SUB_OFFSETS = np.array([-0.13, 0.0, 0.13], dtype=np.float64)
+_RAY_ANGLES = (EYE_ANGLES[:, None] + _SUB_OFFSETS[None, :]).reshape(-1)
+_COS_EYE = np.cos(EYE_ANGLES)
+_SIN_EYE = np.sin(EYE_ANGLES)
 
 
 def _poisson_cylinders(
@@ -178,13 +185,14 @@ class AvoidBenchTask:
     def __init__(
         self,
         dt: float = 0.02,
-        max_steps: int = 400,
+        max_steps: int = 500,
         goal_dist: float = 10.0,
         r_poisson: float = 2.2,
         r_obs: float = 0.25,
         r_drone: float = 0.15,
         goal_radius: float = 1.0,
-        sense_range: float = 3.5,
+        sense_range: float = 4.0,
+        sensor_noise: float = 0.015,
     ) -> None:
         self.dt = dt
         self.max_steps = max_steps
@@ -194,6 +202,7 @@ class AvoidBenchTask:
         self.r_drone = r_drone
         self.goal_radius = goal_radius
         self.sense_range = sense_range
+        self.sensor_noise = sensor_noise
         self.rgs = float((r_poisson - 2.0 * r_obs) / (2.0 * r_drone))
 
         self.mass = 0.03
@@ -291,54 +300,81 @@ class AvoidBenchTask:
         self.t = 0
         return self.observe()
 
-    def _looming(self, pos: np.ndarray, yaw: float, vel_body: np.ndarray) -> tuple[float, float, float, float]:
-        """Retinal looming cues (lat escape sign, frontal loom, saccade age, min clearance)."""
-        if len(self.obstacles) == 0:
-            return 0.0, 0.0, 0.0, self.sense_range
+    def _compound_eye(
+        self, pos: np.ndarray, yaw: float, vel_body: np.ndarray
+    ) -> tuple[np.ndarray, float, float, float, float]:
+        """Vectorized 9-sector compound-eye ray-cast against cylinders and room walls.
 
-        rel = self.obstacles - pos[:2]
-        dists = np.linalg.norm(rel, axis=1)
-        clear = dists - (self.r_obs + self.r_drone)
-        min_clear = float(np.min(clear))
+        Returns `(eye[9], loom_lat, loom_front, loom_age, min_clear)`.
+        """
+        r_max = self.sense_range
+        world_angles = yaw + _RAY_ANGLES
+        ux = np.cos(world_angles)
+        uy = np.sin(world_angles)
+        ray_dists = np.full(len(_RAY_ANGLES), r_max, dtype=np.float64)
 
-        cy, sy = math.cos(yaw), math.sin(yaw)
-        # Rotate world offset into horizontal body frame (+dx forward, +dy left).
-        dx = cy * rel[:, 0] + sy * rel[:, 1]
-        dy = -sy * rel[:, 0] + cy * rel[:, 1]
-        goal_rel = self.goal[:2] - pos[:2]
-        goal_dy = -sy * float(goal_rel[0]) + cy * float(goal_rel[1])
+        # Ray-wall intersections (room boundaries x_bounds, y_bounds).
+        px, py = float(pos[0]), float(pos[1])
+        eps = 1e-9
+        with np.errstate(divide="ignore", invalid="ignore"):
+            tx = np.where(ux > eps, (self.x_bounds[1] - px) / ux, np.where(ux < -eps, (self.x_bounds[0] - px) / ux, r_max))
+            ty = np.where(uy > eps, (self.y_bounds[1] - py) / uy, np.where(uy < -eps, (self.y_bounds[0] - py) / uy, r_max))
+        wall_t = np.minimum(np.where(tx > 0.0, tx, r_max), np.where(ty > 0.0, ty, r_max))
+        ray_dists = np.minimum(ray_dists, wall_t)
 
-        best_lat_mag = 0.0
-        best_lat = 0.0
-        best_front = 0.0
+        # Ray-cylinder intersections.
+        min_clear = float(
+            min(
+                px - self.x_bounds[0],
+                self.x_bounds[1] - px,
+                py - self.y_bounds[0],
+                self.y_bounds[1] - py,
+            )
+            - self.r_drone
+        )
+        if len(self.obstacles) > 0:
+            rel = self.obstacles - pos[:2]  # (M, 2)
+            rel_x = rel[:, 0:1]
+            rel_y = rel[:, 1:2]
+            c_dist2 = rel_x * rel_x + rel_y * rel_y
+            c_clear = np.sqrt(c_dist2[:, 0]) - (self.r_obs + self.r_drone)
+            min_clear = min(min_clear, float(np.min(c_clear)))
+
+            # Project cylinder centers onto each ray (M, R).
+            proj = rel_x * ux[None, :] + rel_y * uy[None, :]
+            perp2 = c_dist2 - proj * proj
+            r2 = self.r_obs * self.r_obs
+            hit = (proj > 0.0) & (perp2 < r2)
+            if np.any(hit):
+                delta = np.sqrt(np.maximum(0.0, r2 - np.where(hit, perp2, r2)))
+                t_hit = np.where(hit, np.maximum(0.0, proj - delta), r_max)
+                ray_dists = np.minimum(ray_dists, np.min(t_hit, axis=0))
+
+        # Collapse 3 sub-rays per ommatidial sector by minimum distance; subtract drone radius on hits.
+        sector_dist = ray_dists.reshape(EYE_SECTORS, len(_SUB_OFFSETS)).min(axis=1)
+        sector_clear = np.where(sector_dist < r_max, np.maximum(0.0, sector_dist - self.r_drone), r_max)
+        prox = np.clip((r_max - sector_clear) / r_max, 0.0, 1.0)
         vx_b, vy_b = float(vel_body[0]), float(vel_body[1])
+        v_app = np.maximum(0.0, vx_b * _COS_EYE + vy_b * _SIN_EYE)
+        eye = np.clip(prox * (0.65 + 0.35 * np.clip(v_app / 2.0, 0.0, 1.0)), 0.0, 1.0)
+        if self.sensor_noise > 0.0:
+            eye = np.clip(eye + self.np_random.normal(0.0, self.sensor_noise, size=EYE_SECTORS), 0.0, 1.0)
 
-        for i in range(len(self.obstacles)):
-            dist = float(dists[i])
-            if dist > self.sense_range or dx[i] <= -self.r_obs:
-                continue
-            theta = math.atan2(float(dy[i]), float(dx[i]))
-            if abs(theta) > 1.25:
-                continue
-            d_surf = max(0.05, float(clear[i]))
-            v_app = max(0.0, (vx_b * float(dx[i]) + vy_b * float(dy[i])) / max(dist, 1e-6))
-            loom = float(np.clip((self.r_obs / d_surf) * (0.45 + 0.55 * v_app / 2.0), 0.0, 1.0))
-            if loom > best_lat_mag:
-                best_lat_mag = loom
-                if abs(float(dy[i])) < 0.15:
-                    # Obstacle dead ahead: turn toward the side the goal lies on.
-                    sign = 1.0 if goal_dy >= 0.0 else -1.0
-                else:
-                    # Obstacle on left (+dy) -> escape right (-1); on right (-dy) -> escape left (+1).
-                    sign = -1.0 if dy[i] > 0.0 else 1.0
-                best_lat = sign * loom
-            if abs(theta) < 0.35 and d_surf < 1.8:
-                front = float(np.clip((self.r_obs / d_surf) * (0.5 + 0.5 * v_app / 2.0), 0.0, 1.0))
-                if front > best_front:
-                    best_front = front
-
-        age = float(np.clip(self.loom_steps / 8.0, 0.0, 1.0)) if (abs(best_lat) + best_front) > 0.2 else 0.0
-        return best_lat, best_front, age, min_clear
+        # Derive emergency loom summary directly from the compound eye.
+        left_peak = float(np.max(eye[:EYE_CENTER]))
+        right_peak = float(np.max(eye[EYE_CENTER + 1 :]))
+        front = float(eye[EYE_CENTER])
+        # Positive loom_lat = escape left (right eye blocked); negative = escape right (left eye blocked).
+        if abs(right_peak - left_peak) < 0.05 and front > 0.4:
+            cy, sy = math.cos(yaw), math.sin(yaw)
+            goal_rel = self.goal[:2] - pos[:2]
+            goal_dy = -sy * float(goal_rel[0]) + cy * float(goal_rel[1])
+            lat = (1.0 if goal_dy >= 0.0 else -1.0) * front
+        else:
+            lat = float(np.clip(right_peak - left_peak, -1.0, 1.0))
+        threat = max(abs(lat), front)
+        age = float(np.clip(self.loom_steps / 8.0, 0.0, 1.0)) if threat > 0.55 else 0.0
+        return eye.astype(np.float32), lat, front, age, min_clear
 
     def observe(self) -> np.ndarray:
         pos, euler, vel, omega = np.split(self.state, 4)
@@ -347,7 +383,7 @@ class AvoidBenchTask:
         goal_rel_world = self.goal - pos
         goal_rel_body = rot.T @ goal_rel_world
         goal_bearing = math.atan2(float(goal_rel_world[1]), float(goal_rel_world[0]))
-        lat, front, age, _clear = self._looming(pos, float(euler[2]), vel_body)
+        eye, lat, front, age, _clear = self._compound_eye(pos, float(euler[2]), vel_body)
         # Keep channel Z as pos[2] / 2.0 (same as hover/menotaxis) so ventral flow reads height.
         pos_chan = np.array(
             [
@@ -366,6 +402,7 @@ class AvoidBenchTask:
             loom_lat=lat,
             loom_front=front,
             loom_age=age,
+            eye=eye,
         )
 
     def step(self, action: np.ndarray) -> tuple[np.ndarray, float, bool, dict]:
@@ -387,13 +424,15 @@ class AvoidBenchTask:
         acc = aux["acc"]
 
         self.d_trav += float(np.linalg.norm(pos - prev_pos))
+        jerk_step = 0.0
         if self.t > 1:
             # Integral of ||jerk||_2 dt = sum ||acc_t - acc_{t-1}||_2.
-            self.energy_cost += float(np.linalg.norm(acc - self.prev_acc))
+            jerk_step = float(np.linalg.norm(acc - self.prev_acc))
+            self.energy_cost += jerk_step
         self.prev_acc = acc.copy()
 
-        lat, front, _age, min_clear = self._looming(pos, float(yaw), vel_body)
-        if abs(lat) + front > 0.2:
+        _eye, lat, front, _age, min_clear = self._compound_eye(pos, float(yaw), vel_body)
+        if max(abs(lat), front) > 0.55:
             self.loom_steps = min(self.loom_steps + 1, 8)
         else:
             self.loom_steps = 0
@@ -418,15 +457,16 @@ class AvoidBenchTask:
 
         alt_err = float(pos[2] - float(self.goal[2]))
         clear_pen = 0.0
-        if min_clear < 0.8:
-            margin = max(0.0, 1.0 - max(0.0, min_clear) / 0.8)
-            clear_pen = 0.25 * margin * margin
+        if min_clear < 0.75:
+            margin = max(0.0, 1.0 - max(0.0, min_clear) / 0.75)
+            clear_pen = 0.35 * margin * margin
         reward = (
             0.12 * max(0.0, aux["upright"])
             + 0.12 * float(math.exp(-2.0 * alt_err * alt_err))
             + 3.0 * progress
             - clear_pen
             - 0.02 * float(np.mean(a**2))
+            - 0.005 * min(jerk_step, 5.0)
         )
         pulse = 0.0
         if finished:

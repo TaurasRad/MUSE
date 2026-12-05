@@ -39,7 +39,7 @@ WING_NERVE = r"ADMN|PDMN"
 WING_MN_TYPE = r"(?i)(?:DLMn|DVMn|TTMn|STTMm|hg[0-9]|b[123] MN|i[12] MN|tp[n12]|PSI|tergopleural)"
 FLIGHT_DN_MANC = r"(?i)^(?:DNht|DNut|DNwt|DNnt)"
 FLIGHT_DN_TYPE = r"(?i)^(?:DNp01|DNp03|DNp06|DNp07|DNp11|DNa03|DNg0[0-9]|DNg1[0-2]|DNg106)"
-VISUAL_TYPE = r"(?i)^(?:HSN|HSE|HSS|VS|VST[12]|VSm)(?:$|[^A-Za-z])"
+VISUAL_TYPE = r"(?i)^(?:HSN|HSE|HSS|HST|H2|VS|VST[12]|VSm|LC4|LC6|LC10|LC16|LC23|LPLC1|LPLC2|OCG01|vCal|Nod5)(?:$|[^A-Za-z])"
 # Central complex, mushroom body, and the named loom / steering descending types.
 DECISION_TYPE = (
     r"(?i)(?:^EPG|^FC2|^PFL|^PFN|^PEG|^PEN|^EL|^Delta7|^hDelta|"

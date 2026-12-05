@@ -38,6 +38,7 @@ def main() -> None:
     parser.add_argument("--horizon", type=int, default=512)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--weight-mode", choices=("frozen", "type_scale", "unlocked"), default="frozen")
+    parser.add_argument("--circuit-mode", choices=("learnable", "fixed", "off"), default="learnable")
     parser.add_argument("--prior", type=float, default=1e-3, help="Pull synapses toward their biological counts.")
     parser.add_argument("--ppo-epochs", type=int, default=4)
     parser.add_argument("--minibatch", type=int, default=256)
@@ -76,6 +77,7 @@ def main() -> None:
         epochs=epochs,
         device=args.device,
         weight_mode=args.weight_mode,
+        circuit_mode=args.circuit_mode,
         init_ckpt=args.init,
         prior_coef=args.prior,
         ppo_epochs=args.ppo_epochs,

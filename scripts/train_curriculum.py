@@ -55,6 +55,12 @@ def main() -> None:
     parser.add_argument("--eval-every", type=int, default=1, help="Evaluate and log every N epochs.")
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--prior", type=float, default=1e-3)
+    parser.add_argument(
+        "--circuit-mode",
+        choices=("learnable", "fixed", "off"),
+        default="learnable",
+        help="Auxiliary compass/emergency circuit arbitration mode.",
+    )
     parser.add_argument("--device", default="cpu")
     args = parser.parse_args()
     tasks = available_tasks()
@@ -80,6 +86,7 @@ def main() -> None:
             epochs=n_ep,
             device=args.device,
             weight_mode=mode,
+            circuit_mode=args.circuit_mode,
             init_ckpt=previous,
             prior_coef=args.prior,
             history_path=HISTORY,

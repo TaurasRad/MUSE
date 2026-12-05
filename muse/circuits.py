@@ -1,9 +1,9 @@
-"""Compass, PFL3, mushroom body, and loom arbitration.
+"""Compass, PFL3, mushroom body, and gentle emergency loom arbitration.
 
-These are the pieces a one-hop wiring diagram does not compute. They are
-fixed circuits: PPO does not train them, and the critic does not write
-into the mushroom body. A reward pulse depresses the Kenyon synapses that
-were active, and those outputs bias the goal bump.
+Supplies the pieces a one-hop MaleCNS wiring diagram does not compute on its
+own (ring-attractor heading comparison and mushroom-body reward depression),
+while keeping fixed reflexes soft so the MaleCNS connectome learns to steer
+through obstacles from its multi-sector compound eye.
 """
 
 from __future__ import annotations
@@ -14,7 +14,17 @@ import torch
 from torch import nn
 
 from .outputs import ACT_DIM
-from .sensors import GOAL, LOOM_AGE, LOOM_FRONT, LOOM_LAT, YAW, flow_from_obs
+from .sensors import (
+    EYE_CENTER,
+    EYE_END,
+    EYE_START,
+    GOAL,
+    LOOM_AGE,
+    LOOM_FRONT,
+    LOOM_LAT,
+    YAW,
+    flow_from_obs,
+)
 
 
 class FlightCircuits(nn.Module):
@@ -67,17 +77,46 @@ class FlightCircuits(nn.Module):
         lat = obs[:, LOOM_LAT]
         front = obs[:, LOOM_FRONT]
         age = obs[:, LOOM_AGE].clamp(0.0, 1.0)
-        threat = (lat.abs() + front).clamp(0.0, 1.0)
-        active = threat > 0.2
-        inhibit = torch.where(active, 0.85 * threat, obs.new_zeros(threat.shape))
-        add = obs.new_zeros(obs.shape[0], ACT_DIM)
-        # PFL3 comparison drives yaw and a modest coordinated ENU bank (-roll = bank left).
-        # Looming obstacles trigger a banked escape saccade plus backward-pitch braking.
-        add[:, 1] = -0.25 * turn - 0.85 * lat * (1.0 - age)
-        add[:, 2] = -0.55 * front
-        add[:, 3] = 0.85 * turn + 1.25 * lat * (0.35 + 0.65 * age)
-        add[:, 0] = -0.35 * front
-        return {"add": add, "inhibit": inhibit, "saccade": active.float()}
+
+        # Attenuate the fixed compass assist when the frontal compound eye sees clutter,
+        # so the compass never forces the drone straight into an obstacle on the goal line.
+        if obs.shape[1] >= EYE_END:
+            eye = obs[:, EYE_START:EYE_END].clamp(0.0, 1.0)
+            front_clutter = torch.maximum(
+                eye[:, EYE_CENTER],
+                0.75 * torch.maximum(eye[:, EYE_CENTER - 1], eye[:, EYE_CENTER + 1]),
+            )
+        else:
+            front_clutter = front.clamp(0.0, 1.0)
+        compass_scale = (1.0 - 0.85 * front_clutter).clamp(0.1, 1.0)
+
+        compass = obs.new_zeros(obs.shape[0], ACT_DIM)
+        compass[:, 1] = -0.15 * compass_scale * turn
+        compass[:, 3] = 0.50 * compass_scale * turn
+
+        # Emergency-only loom reflex: stays off during routine obstacle navigation
+        # (threat <= 0.55) so the MaleCNS connectome learns full visuomotor steering,
+        # and caps inhibition at 0.35 so the connectome is never silenced.
+        threat = torch.maximum(lat.abs(), front).clamp(0.0, 1.0)
+        emerg = ((threat - 0.55) / 0.45).clamp(0.0, 1.0)
+        active = threat > 0.55
+        inhibit = 0.35 * emerg
+
+        reflex = obs.new_zeros(obs.shape[0], ACT_DIM)
+        lat_e = lat * emerg
+        front_e = front * emerg
+        reflex[:, 0] = -0.85 * front_e
+        reflex[:, 1] = -0.85 * lat_e * (1.0 - age)
+        reflex[:, 2] = -0.55 * front_e
+        reflex[:, 3] = 1.25 * lat_e * (0.35 + 0.65 * age)
+
+        return {
+            "compass": compass,
+            "reflex": reflex,
+            "add": compass + reflex,
+            "inhibit": inhibit,
+            "saccade": active.float(),
+        }
 
     @torch.no_grad()
     def depress(self, obs: torch.Tensor, pulse: float) -> None:
