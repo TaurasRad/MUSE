@@ -7,11 +7,16 @@ Unlocked synapses stay an ablation:
 Usage:
     py -3 scripts/train_curriculum.py
     py -3 scripts/train_curriculum.py --epochs 2 --horizon 128 --device cpu
+
+After the last stage, the best AvoidBench checkpoint is scored on the held-out
+IROS course. The printed test score is the fraction of the five areas cleared.
 """
 
 from __future__ import annotations
 
 import argparse
+import importlib.util
+import json
 import sys
 import time
 from pathlib import Path
@@ -42,6 +47,45 @@ def _parse_stage_epochs(spec: str | None, default_epochs: int) -> list[int]:
     return parts
 
 
+def _score_iros(run_id: str, device: str, trials: int) -> None:
+    """Score the best AvoidBench checkpoint. The printed test score is the result."""
+    from muse.rl import append_history
+
+    best = CKPT_DIR / "avoidbench_type_scale_policy.pt"
+    if not best.exists():
+        best = CKPT_DIR / "avoidbench_latest.pt"
+    if not best.exists():
+        print("IROS test skipped: no AvoidBench checkpoint")
+        return
+    spec = importlib.util.spec_from_file_location("validate_iros", ROOT / "scripts" / "validate_iros.py")
+    if spec is None or spec.loader is None:
+        raise RuntimeError("could not load scripts/validate_iros.py")
+    validate_iros = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(validate_iros)
+    format_report = validate_iros.format_report
+    validate_checkpoint = validate_iros.validate_checkpoint
+
+    report = validate_checkpoint(best, trials=trials, device=device)
+    print("\n" + format_report(report))
+    out = CKPT_DIR / f"iros_challenge_{run_id}.json"
+    out.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(f"wrote {out}")
+    append_history(
+        HISTORY,
+        {
+            "run_id": run_id,
+            "task": "iros",
+            "kind": "test",
+            "test_score": report["test_score"],
+            "finish_rate": report["finish_rate"],
+            "mean_zones_cleared": report["mean_zones_cleared"],
+            "zone_clear_rate": report["zone_clear_rate"],
+            "checkpoint": str(best),
+            "trials": trials,
+        },
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--epochs", type=int, default=8, help="PPO batches per stage (overridden by --stage-epochs).")
@@ -62,6 +106,8 @@ def main() -> None:
         help="Auxiliary compass/emergency circuit arbitration mode.",
     )
     parser.add_argument("--device", default="cpu")
+    parser.add_argument("--iros-trials", type=int, default=8, help="Held-out IROS course trials after training.")
+    parser.add_argument("--skip-iros", action="store_true", help="Do not run the IROS test after training.")
     args = parser.parse_args()
     tasks = available_tasks()
     stage_epochs = _parse_stage_epochs(args.stage_epochs, args.epochs)
@@ -102,6 +148,8 @@ def main() -> None:
         print(f"figure {plot_history(HISTORY, figure, run_id=run_id)}")
     except Exception as exc:
         print(f"progress figure skipped: {exc}")
+    if not args.skip_iros:
+        _score_iros(run_id, args.device, args.iros_trials)
 
 
 if __name__ == "__main__":

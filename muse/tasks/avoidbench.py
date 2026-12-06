@@ -119,6 +119,31 @@ def _poisson_cylinders(
     return np.asarray(points, dtype=np.float64)
 
 
+def _still_blocks(tops: np.ndarray | None, count: int, z: float) -> np.ndarray:
+    """True where an obstacle still occupies the drone's altitude. Missing tops mean full height."""
+    if tops is None or len(tops) != count:
+        return np.ones(count, dtype=bool)
+    return np.asarray(tops, dtype=np.float64) + 0.05 >= z
+
+
+def _frame_boxes(frames, z: float, y_lo: float, y_hi: float) -> np.ndarray:
+    """Wall slabs of a tilted gate. The opening slides sideways as altitude changes."""
+    rows: list[list[float]] = []
+    for frame in frames:
+        center = float(frame["y0"]) + (z - float(frame["z_ref"])) * math.tan(float(frame["tilt"]))
+        half = 0.5 * float(frame["gap"])
+        x0, x1 = float(frame["x0"]), float(frame["x1"])
+        low = center - half
+        high = center + half
+        if low > y_lo + 0.05:
+            rows.append([x0, y_lo, x1, low])
+        if high < y_hi - 0.05:
+            rows.append([x0, high, x1, y_hi])
+    if not rows:
+        return np.zeros((0, 4), dtype=np.float64)
+    return np.asarray(rows, dtype=np.float64)
+
+
 def _doorway_boxes(
     x: float,
     y_lo: float,
@@ -282,6 +307,9 @@ class AvoidBenchTask:
         self.obstacles = np.zeros((0, 2), dtype=np.float64)
         self.radii = np.zeros(0, dtype=np.float64)
         self.boxes = np.zeros((0, 4), dtype=np.float64)
+        self.cyl_top = np.zeros(0, dtype=np.float64)
+        self.box_top = np.zeros(0, dtype=np.float64)
+        self.frames: tuple = ()
         self.d_min = self.base_goal_dist
         self.d_trav = 0.0
         self.prev_dist = self.base_goal_dist
@@ -648,10 +676,22 @@ class AvoidBenchTask:
             - self.r_drone
         )
 
-        # Ray-cylinder intersections.
+        # Ray-cylinder intersections. Pillars the drone has already climbed over are invisible.
+        z_here = float(pos[2])
         radii = self._obstacle_radii()
-        if len(self.obstacles) > 0:
-            rel = self.obstacles - pos[:2]  # (M, 2)
+        obstacles = self.obstacles
+        if len(obstacles) > 0:
+            keep = _still_blocks(self.cyl_top, len(obstacles), z_here)
+            obstacles = obstacles[keep]
+            radii = radii[keep]
+        boxes = self.boxes
+        if len(boxes) > 0:
+            boxes = boxes[_still_blocks(self.box_top, len(boxes), z_here)]
+        frame_boxes = _frame_boxes(getattr(self, "frames", ()), z_here, self.y_bounds[0], self.y_bounds[1])
+        if len(frame_boxes):
+            boxes = np.vstack([boxes, frame_boxes]) if len(boxes) else frame_boxes
+        if len(obstacles) > 0:
+            rel = obstacles - pos[:2]  # (M, 2)
             rel_x = rel[:, 0:1]
             rel_y = rel[:, 1:2]
             c_dist2 = rel_x * rel_x + rel_y * rel_y
@@ -668,11 +708,11 @@ class AvoidBenchTask:
                 ray_dists = np.minimum(ray_dists, np.min(t_hit, axis=0))
 
         # Ray-box (flat wall / partition / furniture) slab intersections.
-        if len(self.boxes) > 0:
-            bx0 = self.boxes[:, 0:1]
-            by0 = self.boxes[:, 1:2]
-            bx1 = self.boxes[:, 2:3]
-            by1 = self.boxes[:, 3:4]
+        if len(boxes) > 0:
+            bx0 = boxes[:, 0:1]
+            by0 = boxes[:, 1:2]
+            bx1 = boxes[:, 2:3]
+            by1 = boxes[:, 3:4]
 
             # Exact point-to-AABB clearance (negative if inside box).
             dx_out = np.maximum(np.maximum(bx0[:, 0] - px, 0.0), px - bx1[:, 0])
