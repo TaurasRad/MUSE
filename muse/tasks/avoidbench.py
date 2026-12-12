@@ -323,12 +323,12 @@ class AvoidBenchTask:
         self.np_random = np.random.default_rng()
 
     def set_curriculum(self, frac: float) -> None:
-        """Early AvoidBench epochs stay on the fixed forest with nominal physics.
+        """The first 400 AvoidBench epochs stay on the fixed forest.
 
-        After 35% of the stage, episodes draw the five layouts plus wind,
-        mass, and compass randomization.
+        `frac` is completed epochs divided by 400. At 1 the five layouts,
+        wind, mass, and compass randomization begin.
         """
-        if float(frac) < 0.35:
+        if float(frac) < 1.0:
             self.randomize = False
             self.physics = "nominal"
         else:
@@ -938,12 +938,15 @@ class AvoidBenchTask:
             margin = max(0.0, 1.0 - max(0.0, min_clear) / 0.75)
             clear_pen = 0.35 * margin * margin
 
+        # Progress is paid only while the vehicle is clear of obstacles. A crash
+        # costs more than the progress the last half-metre could have earned.
+        shaped_progress = 5.0 * geo_progress if min_clear > 0.5 else 0.0
         # Net hover reward is tiny (~+0.02/step) so stalling never beats weaving to the goal.
         reward = (
             0.03 * max(0.0, aux["upright"])
             + 0.03 * float(math.exp(-2.0 * alt_err * alt_err))
             - 0.04
-            + 5.0 * geo_progress
+            + shaped_progress
             - clear_pen
             - 0.02 * float(np.mean(a**2))
             - 0.005 * min(jerk_step, 5.0)
@@ -954,7 +957,7 @@ class AvoidBenchTask:
             reward += 25.0 + time_bonus
             pulse = 1.0
         elif collided:
-            reward -= 8.0
+            reward -= 25.0
 
         done = bool(finished or collided or self.t >= self.max_steps)
         fail = self._outcome(pos, roll, pitch, hit_obs, finished)

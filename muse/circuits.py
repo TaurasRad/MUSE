@@ -89,26 +89,29 @@ class FlightCircuits(nn.Module):
             )
         else:
             front_clutter = front.clamp(0.0, 1.0)
-        compass_scale = (1.0 - 0.85 * front_clutter).clamp(0.1, 1.0)
+        # Dodge starts while there is still room to turn. Clutter can zero the
+        # compass; the old 0.1 floor kept steering into the obstacle.
+        threat = torch.maximum(lat.abs(), front).clamp(0.0, 1.0)
+        emerg = ((threat - 0.25) / 0.75).clamp(0.0, 1.0)
+        active = threat > 0.25
+        compass_scale = (1.0 - 0.85 * front_clutter).clamp(0.0, 1.0)
+        compass_scale = torch.where(active, torch.zeros_like(compass_scale), compass_scale)
 
         compass = obs.new_zeros(obs.shape[0], ACT_DIM)
         compass[:, 1] = -0.15 * compass_scale * turn
         compass[:, 3] = 0.50 * compass_scale * turn
 
-        # Emergency-only loom reflex: stays off during routine obstacle navigation
-        # (threat <= 0.55) so the MaleCNS connectome learns full visuomotor steering,
-        # and caps inhibition at 0.35 so the connectome is never silenced.
-        threat = torch.maximum(lat.abs(), front).clamp(0.0, 1.0)
-        emerg = ((threat - 0.55) / 0.45).clamp(0.0, 1.0)
-        active = threat > 0.55
+        # Lateral loom banks then yaws and leaves thrust alone. Frontal loom
+        # only trims thrust, so a gap does not pitch the vehicle into the floor.
+        # Inhibition stays capped so the connectome is never silenced.
         inhibit = 0.35 * emerg
 
         reflex = obs.new_zeros(obs.shape[0], ACT_DIM)
         lat_e = lat * emerg
         front_e = front * emerg
-        reflex[:, 0] = -0.85 * front_e
+        reflex[:, 0] = -0.20 * front_e
         reflex[:, 1] = -0.85 * lat_e * (1.0 - age)
-        reflex[:, 2] = -0.55 * front_e
+        reflex[:, 2] = 0.0
         reflex[:, 3] = 1.25 * lat_e * (0.35 + 0.65 * age)
 
         return {

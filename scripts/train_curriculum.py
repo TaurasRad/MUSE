@@ -10,8 +10,10 @@ Usage:
 
 After the last stage, the best AvoidBench checkpoint is scored on the held-out
 AvoidBench protocol. Success rate is the headline number. The IROS course is
-the later stress test. `--policy tiny` trains the small onboard network instead
-of the MaleCNS graph.
+the later stress test. `--policy tiny` trains the small onboard network on
+the same course, without the hand-written dodge:
+
+    py -3 scripts/train_curriculum.py --policy tiny --stage-epochs 100,50,4000 --horizon 2048 --n-envs 16 --eval-every 20 --device cuda
 """
 
 from __future__ import annotations

@@ -392,6 +392,7 @@ def evaluate(
 ) -> dict:
     lengths, returns, altitudes, path_errs, progresses, lands = [], [], [], [], [], []
     finisheds, collideds, reds, pefs, agvs, energies, rgss, proc_ms = [], [], [], [], [], [], [], []
+    layout_hits: dict[str, list[bool]] = {}
     own_task = task is None
     if own_task:
         task = task_cls()
@@ -437,6 +438,9 @@ def evaluate(
                 finisheds.append(float(fin))
                 collideds.append(float(last_info.get("collided", False)))
                 reds.append(float(last_info["red"]))
+                layout = str(last_info.get("layout", ""))
+                if layout:
+                    layout_hits.setdefault(layout, []).append(fin)
                 energies.append(float(last_info.get("energy_cost", 0.0)))
                 if "rgs" in last_info:
                     rgss.append(float(last_info["rgs"]))
@@ -470,24 +474,35 @@ def evaluate(
         if pefs:
             out["path_excess_factor"] = float(np.mean(pefs))
             out["avg_goal_velocity"] = float(np.mean(agvs))
+        if layout_hits:
+            cleared = [name for name, flags in layout_hits.items() if any(flags)]
+            out["layouts_cleared"] = len(cleared)
+            out["layout_success"] = {name: float(np.mean(flags)) for name, flags in sorted(layout_hits.items())}
     return out
 
 
 def _is_better(ev: dict, best: dict | None) -> bool:
-    """AvoidBench keeps the higher success rate, then the shorter remaining distance.
+    """AvoidBench prefers more layouts cleared, then success rate, then a shorter remaining distance.
 
     Other tasks keep the higher return.
     """
     if best is None:
         return True
+    if "layouts_cleared" in ev and "layouts_cleared" in best:
+        cleared = int(ev["layouts_cleared"])
+        best_cleared = int(best["layouts_cleared"])
+        if cleared != best_cleared:
+            return cleared > best_cleared
     if "success_rate" in ev and "success_rate" in best:
         sr = float(ev["success_rate"])
         best_sr = float(best["success_rate"])
         if sr > best_sr + 1e-6:
             return True
+        if sr < best_sr - 1e-6:
+            return False
         red = float(ev.get("relative_end_distance", 1.0))
         best_red = float(best.get("relative_end_distance", 1.0))
-        return abs(sr - best_sr) <= 1e-6 and red < best_red - 1e-6
+        return red < best_red - 1e-6
     return float(ev.get("return", -1e18)) > float(best.get("return", -1e18))
 
 
@@ -572,7 +587,10 @@ def train(
     try:
         while collected < target_steps:
             epoch = n_batch + 1
-            _apply_curriculum(vec.tasks, n_batch / max(1, total_epochs))
+            if getattr(task_cls, "name", "") == "avoidbench":
+                _apply_curriculum(vec.tasks, n_batch / 400.0)
+            else:
+                _apply_curriculum(vec.tasks, n_batch / max(1, total_epochs))
 
             def on_roll(step: int, total: int, epoch: int = epoch) -> None:
                 progress.render(epoch, 0.72 * step / total, f"rollout {step}/{total}")
@@ -599,7 +617,7 @@ def train(
             collected += batch_steps
             n_batch += 1
 
-            eval_episodes = 5 if getattr(task_cls, "name", "") == "avoidbench" else 2
+            eval_episodes = 10 if getattr(task_cls, "name", "") == "avoidbench" else 2
             do_eval = (eval_every <= 1) or (n_batch % eval_every == 0) or (collected >= target_steps)
             if do_eval:
                 def on_eval(frac: float, epoch: int = epoch) -> None:
