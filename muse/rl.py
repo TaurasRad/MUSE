@@ -63,6 +63,7 @@ def checkpoint_payload(policy: ConnectomeFlightPolicy, task_cls, ev: dict | None
     return {
         "model": policy.state_dict(),
         "task": task_cls.name,
+        "policy_kind": getattr(policy, "policy_kind", "connectome"),
         "weight_mode": policy.weight_mode,
         "circuit_mode": policy.circuit_mode,
         "action_names": list(task_cls.action_names),
@@ -472,6 +473,38 @@ def evaluate(
     return out
 
 
+def _is_better(ev: dict, best: dict | None) -> bool:
+    """AvoidBench keeps the higher success rate, then the shorter remaining distance.
+
+    Other tasks keep the higher return.
+    """
+    if best is None:
+        return True
+    if "success_rate" in ev and "success_rate" in best:
+        sr = float(ev["success_rate"])
+        best_sr = float(best["success_rate"])
+        if sr > best_sr + 1e-6:
+            return True
+        red = float(ev.get("relative_end_distance", 1.0))
+        best_red = float(best.get("relative_end_distance", 1.0))
+        return abs(sr - best_sr) <= 1e-6 and red < best_red - 1e-6
+    return float(ev.get("return", -1e18)) > float(best.get("return", -1e18))
+
+
+def _make_policy(kind: str, weight_mode: str, circuit_mode: str, device: torch.device):
+    if kind == "tiny":
+        from .tiny import TinyFlightPolicy
+
+        return TinyFlightPolicy().to(device)
+    return ConnectomeFlightPolicy(weight_mode=weight_mode, circuit_mode=circuit_mode).to(device)
+
+
+def _apply_curriculum(tasks, frac: float) -> None:
+    for task in tasks:
+        if hasattr(task, "set_curriculum"):
+            task.set_curriculum(frac)
+
+
 def train(
     task_cls,
     steps: int,
@@ -494,17 +527,18 @@ def train(
     run_id: str | None = None,
     n_envs: int = 1,
     eval_every: int = 1,
+    policy_kind: str = "connectome",
 ) -> dict:
     torch_device = select_device(device)
     if init_ckpt is not None and Path(init_ckpt).exists():
         packed = torch.load(init_ckpt, map_location=torch_device, weights_only=False)
-        policy = ConnectomeFlightPolicy(weight_mode=weight_mode, circuit_mode=circuit_mode).to(torch_device)
+        policy = _make_policy(policy_kind, weight_mode, circuit_mode, torch_device)
         state = packed["model"] if isinstance(packed, dict) and "model" in packed else packed
         policy.load_state_dict(state)
         # Keep stage handoff exploration moderate even if the previous stage drifted.
         policy.clamp_log_std(hi=-1.0)
     else:
-        policy = ConnectomeFlightPolicy(weight_mode=weight_mode, circuit_mode=circuit_mode).to(torch_device)
+        policy = _make_policy(policy_kind, weight_mode, circuit_mode, torch_device)
     policy.train()
     opt = Adam(
         [
@@ -524,17 +558,21 @@ def train(
     )
     collected = 0
     n_batch = 0
-    best = -1e18
+    best_ev: dict | None = None
     history = []
     total_epochs = epochs if epochs is not None else max(1, (steps + batch_steps - 1) // batch_steps)
     target_steps = total_epochs * batch_steps if epochs is not None else steps
     progress = TrainProgress(total_epochs)
     vec = _VecRollout(task_cls, n_envs=n_envs, device=torch_device, act_dim=policy.act_dim)
-    eval_task = task_cls()
+    if getattr(task_cls, "name", "") == "avoidbench":
+        eval_task = task_cls(randomize=True, physics="nominal")
+    else:
+        eval_task = task_cls()
     last_ev: dict = {}
     try:
         while collected < target_steps:
             epoch = n_batch + 1
+            _apply_curriculum(vec.tasks, n_batch / max(1, total_epochs))
 
             def on_roll(step: int, total: int, epoch: int = epoch) -> None:
                 progress.render(epoch, 0.72 * step / total, f"rollout {step}/{total}")
@@ -600,8 +638,8 @@ def train(
                 prune_batch_checkpoints(ckpt.parent, task_cls.name, keep=keep_last)
                 keep_msg = "all" if keep_last <= 0 else str(keep_last)
                 progress.log(f"saved {snap.name}  latest {latest.name}  keep {keep_msg}")
-            if ckpt is not None and do_eval and ev and ev["return"] > best:
-                best = ev["return"]
+            if ckpt is not None and do_eval and ev and _is_better(ev, best_ev):
+                best_ev = dict(ev)
                 save_checkpoint(ckpt, policy, task_cls, ev=ev, batch=n_batch)
     finally:
         progress.close()
@@ -629,4 +667,5 @@ def train(
         save_checkpoint(latest, policy, task_cls, ev=final, batch=n_batch)
         print(f"saved {latest}")
     print(json.dumps(final, indent=2))
-    return {"history": history, "eval": final, "pools": policy.motor.pool_sizes()}
+    pools = policy.motor.pool_sizes() if hasattr(policy, "motor") else {}
+    return {"history": history, "eval": final, "pools": pools}

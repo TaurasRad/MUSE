@@ -268,6 +268,7 @@ class AvoidBenchTask:
         sense_range: float = 4.0,
         sensor_noise: float = 0.015,
         randomize: bool = True,
+        physics: str = "random",
     ) -> None:
         self.dt = dt
         self.max_steps = max_steps
@@ -280,6 +281,7 @@ class AvoidBenchTask:
         self.sense_range = sense_range
         self.sensor_noise = sensor_noise
         self.randomize = randomize
+        self.physics = physics
         self.rgs = float((r_poisson - 2.0 * r_obs) / (2.0 * r_drone))
         self.layout = "forest"
 
@@ -319,6 +321,50 @@ class AvoidBenchTask:
         self.loom_steps = 0
         self.t = 0
         self.np_random = np.random.default_rng()
+
+    def set_curriculum(self, frac: float) -> None:
+        """Early AvoidBench epochs stay on the fixed forest with nominal physics.
+
+        After 35% of the stage, episodes draw the five layouts plus wind,
+        mass, and compass randomization.
+        """
+        if float(frac) < 0.35:
+            self.randomize = False
+            self.physics = "nominal"
+        else:
+            self.randomize = True
+            self.physics = "random"
+
+    def _nominal_physics(self) -> None:
+        self.mass = self.base_mass
+        self.lin_damp = self.base_lin_damp
+        self.ang_damp = self.base_ang_damp
+        self.wind_acc = np.zeros(2, dtype=np.float64)
+        self.compass_offset = 0.0
+        self.sensor_noise_episode = self.sensor_noise
+        self.sector_dropout = 0.0
+
+    def _outcome(self, pos: np.ndarray, roll: float, pitch: float, hit_obs: bool, finished: bool) -> str:
+        if finished:
+            return "success"
+        if abs(roll) > 1.15 or abs(pitch) > 1.15:
+            return "flip"
+        if pos[2] > self.z_bounds[1]:
+            return "ceiling"
+        if pos[2] < self.z_bounds[0]:
+            return "floor"
+        if (
+            pos[0] < self.x_bounds[0]
+            or pos[0] > self.x_bounds[1]
+            or pos[1] < self.y_bounds[0]
+            or pos[1] > self.y_bounds[1]
+        ):
+            return "wall"
+        if hit_obs:
+            return "obstacle"
+        if self.t >= self.max_steps:
+            return "timeout"
+        return "flying"
 
     def _body_rotation(self, euler: np.ndarray) -> np.ndarray:
         roll, pitch, yaw = euler
@@ -600,24 +646,22 @@ class AvoidBenchTask:
             self.np_random = np.random.default_rng(seed)
         if self.randomize:
             self._sample_random_world(seed=seed)
-            # Physical & visual domain randomization for real-life robustness.
-            self.mass = self.base_mass * float(self.np_random.uniform(0.90, 1.10))
-            self.lin_damp = self.base_lin_damp * float(self.np_random.uniform(0.88, 1.12))
-            self.ang_damp = self.base_ang_damp * float(self.np_random.uniform(0.88, 1.12))
-            self.wind_acc = self.np_random.uniform(-0.25, 0.25, size=2)
-            self.compass_offset = float(self.np_random.uniform(-math.pi, math.pi))
-            self.sensor_noise_episode = float(self.np_random.uniform(0.0, 0.03)) if self.sensor_noise > 0.0 else 0.0
-            self.sector_dropout = 0.03 if self.sensor_noise > 0.0 else 0.0
-            heading_jitter = 0.30
+            if self.physics == "nominal":
+                self._nominal_physics()
+                heading_jitter = 0.12
+            else:
+                # Physical & visual domain randomization for real-life robustness.
+                self.mass = self.base_mass * float(self.np_random.uniform(0.90, 1.10))
+                self.lin_damp = self.base_lin_damp * float(self.np_random.uniform(0.88, 1.12))
+                self.ang_damp = self.base_ang_damp * float(self.np_random.uniform(0.88, 1.12))
+                self.wind_acc = self.np_random.uniform(-0.25, 0.25, size=2)
+                self.compass_offset = float(self.np_random.uniform(-math.pi, math.pi))
+                self.sensor_noise_episode = float(self.np_random.uniform(0.0, 0.03)) if self.sensor_noise > 0.0 else 0.0
+                self.sector_dropout = 0.03 if self.sensor_noise > 0.0 else 0.0
+                heading_jitter = 0.30
         else:
             self._sample_fixed_forest()
-            self.mass = self.base_mass
-            self.lin_damp = self.base_lin_damp
-            self.ang_damp = self.base_ang_damp
-            self.wind_acc = np.zeros(2, dtype=np.float64)
-            self.compass_offset = 0.0
-            self.sensor_noise_episode = self.sensor_noise
-            self.sector_dropout = 0.0
+            self._nominal_physics()
             heading_jitter = 0.12
 
         goal_vec = self.goal[:2] - self.start[:2]
@@ -913,6 +957,7 @@ class AvoidBenchTask:
             reward -= 8.0
 
         done = bool(finished or collided or self.t >= self.max_steps)
+        fail = self._outcome(pos, roll, pitch, hit_obs, finished)
         start_goal = max(float(np.linalg.norm(self.goal - self.start)), 1e-6)
         red = float(dist_goal / start_goal)
         trial_time = max(self.t * self.dt, self.dt)
@@ -927,6 +972,7 @@ class AvoidBenchTask:
             "geo_progress": geo_progress,
             "finished": finished,
             "collided": collided,
+            "fail": fail,
             "red": red,
             "pef": pef,
             "agv": agv,

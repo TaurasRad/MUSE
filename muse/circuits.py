@@ -44,7 +44,8 @@ class FlightCircuits(nn.Module):
             cols = torch.randperm(n_feat, generator=generator)[:3]
             proj[i, cols] = torch.randn(3, generator=generator)
         self.register_buffer("kc_proj", proj)
-        self.register_buffer("mb_w", torch.full((2, self.N_KC), 0.15))
+        # 2 x 48 Kenyon readout. PPO trains it; depress() still writes the reward tag.
+        self.mb_w = nn.Parameter(torch.full((2, self.N_KC), 0.15))
         self.mb_lr = 0.05
 
     def _features(self, obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:

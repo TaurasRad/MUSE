@@ -175,6 +175,8 @@ class ConnectomeFlightPolicy(nn.Module):
             id(self.sensory.gain),
             id(self.sensory.bias),
         }
+        if isinstance(self.circuits.mb_w, nn.Parameter):
+            sensory_ids.add(id(self.circuits.mb_w))
         std_id = id(self.log_std)
         fast = [p for p in self.actor_parameters() if id(p) in fast_ids]
         sensory = [p for p in self.actor_parameters() if id(p) in sensory_ids]
@@ -345,15 +347,22 @@ class ConnectomeFlightPolicy(nn.Module):
         )
 
 
-def policy_from_checkpoint(packed, device: torch.device | str | None = None) -> ConnectomeFlightPolicy:
+def policy_from_checkpoint(packed, device: torch.device | str | None = None):
     """Build a policy in the checkpoint's weight mode. Old files were unlocked."""
     state = packed["model"] if isinstance(packed, dict) and "model" in packed else packed
+    kind = "connectome"
     mode = "unlocked"
     circuit_mode = "learnable"
     if isinstance(packed, dict):
+        kind = str(packed.get("policy_kind", "connectome"))
         mode = str(packed.get("weight_mode", "unlocked"))
         circuit_mode = str(packed.get("circuit_mode", "learnable"))
-    policy = ConnectomeFlightPolicy(weight_mode=mode, circuit_mode=circuit_mode)
+    if kind == "tiny":
+        from .tiny import TinyFlightPolicy
+
+        policy = TinyFlightPolicy()
+    else:
+        policy = ConnectomeFlightPolicy(weight_mode=mode, circuit_mode=circuit_mode)
     if device is not None:
         policy = policy.to(device)
     policy.load_state_dict(state)
