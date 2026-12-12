@@ -54,7 +54,7 @@ class ConnectomeFlightPolicy(nn.Module):
         steps: int = 3,
         obs_dim: int = OBS_DIM,
         act_dim: int = ACT_DIM,
-        weight_mode: str = "type_scale",
+        weight_mode: str = "unlocked",
         circuit_mode: str = "learnable",
     ) -> None:
         super().__init__()

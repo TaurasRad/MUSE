@@ -1,10 +1,10 @@
 """Train the fly graph on a named task with fixed (thrust, roll, pitch, yaw) outputs.
 
 Usage:
-    py -3 scripts/train_task.py --task hover --weight-mode frozen
-    py -3 scripts/train_task.py --task menotaxis --weight-mode type_scale
-    py -3 scripts/train_task.py --task loom --weight-mode type_scale
-    py -3 scripts/train_task.py --task hover --weight-mode unlocked
+    py -3 scripts/train_task.py --task hover
+    py -3 scripts/train_task.py --task menotaxis
+    py -3 scripts/train_task.py --task avoidbench
+    py -3 scripts/train_task.py --task avoidbench --weight-mode type_scale
     py -3 scripts/train_task.py --eval
 """
 
@@ -37,7 +37,7 @@ def main() -> None:
     parser.add_argument("--epochs", type=int, default=None, help="PPO batches; overrides --steps as epochs*horizon.")
     parser.add_argument("--horizon", type=int, default=512)
     parser.add_argument("--lr", type=float, default=3e-4)
-    parser.add_argument("--weight-mode", choices=("frozen", "type_scale", "unlocked"), default="frozen")
+    parser.add_argument("--weight-mode", choices=("unlocked", "type_scale", "frozen"), default="unlocked")
     parser.add_argument("--circuit-mode", choices=("learnable", "fixed", "off"), default="learnable")
     parser.add_argument("--prior", type=float, default=1e-3, help="Pull synapses toward their biological counts.")
     parser.add_argument("--ppo-epochs", type=int, default=4)

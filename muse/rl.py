@@ -530,7 +530,7 @@ def train(
     keep_last: int = 0,
     epochs: int | None = None,
     device: str | None = "auto",
-    weight_mode: str = "frozen",
+    weight_mode: str = "unlocked",
     circuit_mode: str = "learnable",
     init_ckpt: Path | None = None,
     prior_coef: float = 1e-3,

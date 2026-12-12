@@ -6,9 +6,13 @@ import json
 from pathlib import Path
 
 STAGES = (
+    ("hover", "unlocked", "Hover, unlocked", "#1b4f72"),
     ("hover", "frozen", "Hover, frozen", "#1b4f72"),
+    ("menotaxis", "unlocked", "Menotaxis, unlocked", "#b9770e"),
     ("menotaxis", "type_scale", "Menotaxis, type scale", "#b9770e"),
+    ("loom", "unlocked", "Loom, unlocked", "#1e8449"),
     ("loom", "type_scale", "Loom, type scale", "#1e8449"),
+    ("avoidbench", "unlocked", "AvoidBench, unlocked", "#7d3c98"),
     ("avoidbench", "type_scale", "AvoidBench, type scale", "#7d3c98"),
 )
 

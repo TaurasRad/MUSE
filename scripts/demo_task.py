@@ -81,7 +81,7 @@ def main() -> None:
         print(f"loaded {ckpt} ({policy.weight_mode})")
     else:
         policy = ConnectomeFlightPolicy().to(device)
-        print("no checkpoint; using an untrained frozen policy")
+        print("no checkpoint; using an untrained policy with free synapse weights")
     slow = args.slow if args.slow is not None else (12.0 if args.gui else 1.0)
     delay = (1.0 / CTRL_HZ) * slow
     if args.gui:

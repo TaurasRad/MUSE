@@ -1,8 +1,8 @@
-"""Train frozen hover, then type-scale menotaxis, then type-scale AvoidBench.
+"""Train hover, menotaxis, then AvoidBench with one free weight per synapse.
 
-Unlocked synapses stay an ablation:
+Type-scale (one gain per transmitter class) stays available as an ablation:
 
-    py -3 scripts/train_task.py --task avoidbench --weight-mode unlocked
+    py -3 scripts/train_task.py --task avoidbench --weight-mode type_scale
 
 Usage:
     py -3 scripts/train_curriculum.py
@@ -36,9 +36,9 @@ from muse.tasks import available_tasks  # noqa: E402
 CKPT_DIR = ROOT / "data" / "flight"
 HISTORY = CKPT_DIR / "curriculum_history.jsonl"
 STAGES = (
-    ("hover", "frozen"),
-    ("menotaxis", "type_scale"),
-    ("avoidbench", "type_scale"),
+    ("hover", "unlocked"),
+    ("menotaxis", "unlocked"),
+    ("avoidbench", "unlocked"),
 )
 
 
@@ -64,7 +64,7 @@ def _score_avoidbench(run_id: str, device: str, trials: int, policy_kind: str) -
     """Score the best AvoidBench checkpoint. Success rate is the result."""
     from muse.rl import append_history
 
-    stem = "tiny" if policy_kind == "tiny" else "type_scale"
+    stem = "tiny" if policy_kind == "tiny" else "unlocked"
     best = CKPT_DIR / f"avoidbench_{stem}_policy.pt"
     if not best.exists():
         best = CKPT_DIR / "avoidbench_latest.pt"
@@ -94,11 +94,12 @@ def _score_avoidbench(run_id: str, device: str, trials: int, policy_kind: str) -
     )
 
 
-def _score_iros(run_id: str, device: str, trials: int) -> None:
+def _score_iros(run_id: str, device: str, trials: int, policy_kind: str) -> None:
     """Score the best AvoidBench checkpoint. The printed test score is the result."""
     from muse.rl import append_history
 
-    best = CKPT_DIR / "avoidbench_type_scale_policy.pt"
+    stem = "tiny" if policy_kind == "tiny" else "unlocked"
+    best = CKPT_DIR / f"avoidbench_{stem}_policy.pt"
     if not best.exists():
         best = CKPT_DIR / "avoidbench_latest.pt"
     if not best.exists():
@@ -204,7 +205,7 @@ def main() -> None:
     if not args.skip_avoidbench:
         _score_avoidbench(run_id, args.device, args.avoid_trials, args.policy)
     if not args.skip_iros:
-        _score_iros(run_id, args.device, args.iros_trials)
+        _score_iros(run_id, args.device, args.iros_trials, args.policy)
 
 
 if __name__ == "__main__":
